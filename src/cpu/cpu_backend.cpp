@@ -1,5 +1,6 @@
 #include "obsidian/backend.hpp"
 #include "obsidian/quant.hpp"
+#include "obsidian/simd_dot.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -145,24 +146,14 @@ void rope_apply_inplace(float* x, int rows, int head_dim, int n_rot, float theta
     }
 }
 
-// GEMV: INT8 row-major [n_out, n_in] + FP32 per-row scale
+// GEMV: INT8 row-major [n_out, n_in] + FP32 per-row scale (AVX2/NEON SIMD accelerated)
 void gemv_i8(ThreadPool& pool, const I8MatrixView& w, const float* x, float* y) {
     const int n_in = w.n_in;
     const int n_out = w.n_out;
     pool.parallel_for(n_out, [&](int r0, int r1) {
         for (int r = r0; r < r1; ++r) {
             const int8_t* row = w.codes + static_cast<size_t>(r) * n_in;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            int j = 0;
-            for (; j + 3 < n_in; j += 4) {
-                acc0 += static_cast<float>(row[j + 0]) * x[j + 0];
-                acc1 += static_cast<float>(row[j + 1]) * x[j + 1];
-                acc2 += static_cast<float>(row[j + 2]) * x[j + 2];
-                acc3 += static_cast<float>(row[j + 3]) * x[j + 3];
-            }
-            float acc = (acc0 + acc1) + (acc2 + acc3);
-            for (; j < n_in; ++j) acc += static_cast<float>(row[j]) * x[j];
-            y[r] = acc * w.scales[r];
+            y[r] = dot_i8_simd(row, x, n_in) * w.scales[r];
         }
     });
 }
@@ -189,47 +180,19 @@ void gemv_fp8(ThreadPool& pool, const Fp8MatrixView& w, const float* x, float* y
     });
 }
 
-// GEMV: BF16 [n_out, n_in]
+// GEMV: BF16 [n_out, n_in] (AVX2/NEON SIMD accelerated)
 void gemv_bf16(ThreadPool& pool, const uint16_t* w, const float* x, float* y, int n_in, int n_out) {
     pool.parallel_for(n_out, [&](int r0, int r1) {
         for (int r = r0; r < r1; ++r) {
             const uint16_t* row = w + static_cast<size_t>(r) * n_in;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            int j = 0;
-            for (; j + 3 < n_in; j += 4) {
-                acc0 += bf16_to_f32(row[j + 0]) * x[j + 0];
-                acc1 += bf16_to_f32(row[j + 1]) * x[j + 1];
-                acc2 += bf16_to_f32(row[j + 2]) * x[j + 2];
-                acc3 += bf16_to_f32(row[j + 3]) * x[j + 3];
-            }
-            float acc = (acc0 + acc1) + (acc2 + acc3);
-            for (; j < n_in; ++j) acc += bf16_to_f32(row[j]) * x[j];
-            y[r] = acc;
+            y[r] = dot_bf16_simd(row, x, n_in);
         }
     });
 }
 
-// Single NVFP4 row dot product against FP32 x[n_in] (exact match to Basalt/ggml NVFP4 contract!)
+// Single NVFP4 row dot product against FP32 x[n_in] (AVX2 pshufb / ARM64 NEON vqtbl1q_s8 accelerated)
 inline float nvfp4_row_dot(const uint8_t* row_bytes, const float* x, int n_in) noexcept {
-    const int nb = n_in / QK_NVFP4;
-    float total = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const auto* blk = reinterpret_cast<const BlockNvfp4*>(row_bytes + static_cast<size_t>(b) * sizeof(BlockNvfp4));
-        const float* xb = x + b * QK_NVFP4;
-        for (int s = 0; s < 4; ++s) {
-            const float d = kUe4M3HalfLut.v[blk->d[s] & 0x7Fu];
-            const uint8_t* qs = blk->qs + s * 8;
-            const float* xs = xb + s * 16;
-            float sub_sum = 0.0f;
-            for (int j = 0; j < 8; ++j) {
-                const uint8_t byte = qs[j];
-                sub_sum += static_cast<float>(kValuesFp4[byte & 0x0Fu]) * xs[j];
-                sub_sum += static_cast<float>(kValuesFp4[byte >> 4])    * xs[j + 8];
-            }
-            total += sub_sum * d;
-        }
-    }
-    return total;
+    return dot_nvfp4_simd(row_bytes, x, n_in);
 }
 
 // ============================================================================

@@ -1,6 +1,7 @@
 #include "obsidian/dflash2.hpp"
 
 #include "obsidian/quant.hpp"
+#include "obsidian/simd_dot.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,51 +39,15 @@ inline void apply_rope_neox_f32(float* v, int head_dim, int pos, const float* in
 }
 
 inline float dot_q8_0_row(const uint8_t* row_ptr, const float* x, int K) {
-    const int nb = K / QK_Q8_0;
-    const auto* blks = reinterpret_cast<const BlockQ8_0*>(row_ptr);
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const float d = f16_to_f32(blks[b].d);
-        const int8_t* q = blks[b].qs;
-        const float* xb = x + b * QK_Q8_0;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        for (int j = 0; j < 32; j += 4) {
-            s0 += static_cast<float>(q[j + 0]) * xb[j + 0];
-            s1 += static_cast<float>(q[j + 1]) * xb[j + 1];
-            s2 += static_cast<float>(q[j + 2]) * xb[j + 2];
-            s3 += static_cast<float>(q[j + 3]) * xb[j + 3];
-        }
-        acc += d * ((s0 + s1) + (s2 + s3));
-    }
-    return acc;
+    return dot_q8_0_simd(row_ptr, x, K);
 }
 
 inline float dot_bf16_row(const uint16_t* row_ptr, const float* x, int K) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    int k = 0;
-    for (; k + 3 < K; k += 4) {
-        s0 += bf16_to_f32(row_ptr[k + 0]) * x[k + 0];
-        s1 += bf16_to_f32(row_ptr[k + 1]) * x[k + 1];
-        s2 += bf16_to_f32(row_ptr[k + 2]) * x[k + 2];
-        s3 += bf16_to_f32(row_ptr[k + 3]) * x[k + 3];
-    }
-    float acc = (s0 + s1) + (s2 + s3);
-    for (; k < K; ++k) acc += bf16_to_f32(row_ptr[k]) * x[k];
-    return acc;
+    return dot_bf16_simd(row_ptr, x, K);
 }
 
 inline float dot_i8_row(const int8_t* row_ptr, float scale, const float* x, int K) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    int k = 0;
-    for (; k + 3 < K; k += 4) {
-        s0 += static_cast<float>(row_ptr[k + 0]) * x[k + 0];
-        s1 += static_cast<float>(row_ptr[k + 1]) * x[k + 1];
-        s2 += static_cast<float>(row_ptr[k + 2]) * x[k + 2];
-        s3 += static_cast<float>(row_ptr[k + 3]) * x[k + 3];
-    }
-    float acc = (s0 + s1) + (s2 + s3);
-    for (; k < K; ++k) acc += static_cast<float>(row_ptr[k]) * x[k];
-    return acc * scale;
+    return dot_i8_simd(row_ptr, x, K) * scale;
 }
 
 template <typename Fn>

@@ -3,6 +3,7 @@
 #include "obsidian/backend.hpp"
 #include "obsidian/dflash2.hpp"
 #include "obsidian/model.hpp"
+#include "obsidian/session_pool.hpp"
 #include "obsidian/tokenizer.hpp"
 
 #include <functional>
@@ -40,6 +41,20 @@ struct GenerateResult {
     std::string stop_reason = "end_turn";
 };
 
+struct EngineMetrics {
+    uint64_t total_requests = 0;
+    uint64_t total_prompt_tokens = 0;
+    uint64_t total_cached_tokens = 0;
+    uint64_t total_generated_tokens = 0;
+    double   total_prefill_ms = 0.0;
+    double   total_decode_ms = 0.0;
+    uint64_t total_spec_rounds = 0;
+    uint64_t total_spec_accepted = 0;
+    int      num_slots = 1;
+    uint64_t kv_bytes_used = 0;
+    std::vector<int> slot_cached_tokens;
+};
+
 class ObsidianEngine {
 public:
     bool init(
@@ -50,13 +65,16 @@ public:
         bool force_cpu,
         int cpu_threads,
         std::string& err,
-        bool enable_dflash2 = true);
+        bool enable_dflash2 = true,
+        int n_slots = 1);
 
     const Qwen4Model&   model()     const { return model_; }
     const BpeTokenizer& tokenizer() const { return tokenizer_; }
     const ComputeBackend& backend() const { return *backend_; }
     const MemoryPlan&   plan()      const { return plan_; }
     bool dflash2_active() const { return use_dflash2_ && dflash2_.loaded(); }
+    bool dflash2_on_gpu() const { return dflash2_gpu_; }
+    EngineMetrics metrics() const;
 
     // Token callback receives (token_id, piece_text); return false to cancel generation early
     bool generate(
@@ -85,10 +103,11 @@ private:
     bool use_dflash2_ = false;
     bool dflash2_gpu_ = false;
     std::unique_ptr<ComputeBackend> backend_;
-    std::unique_ptr<SessionHandle> session_;
-    std::vector<int32_t> cached_tokens_;
+    SessionPool pool_;
+    int dflash2_slot_id_ = -1;
     std::vector<float> logits_;
-    std::mutex mu_;
+    EngineMetrics metrics_;
+    mutable std::mutex mu_;
 };
 
 } // namespace obsidian

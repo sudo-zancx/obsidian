@@ -20,6 +20,7 @@ struct TapCapture {
     int n_targets = 0;
     float* out_taps = nullptr;
     int max_rows = 0;
+    bool gpu_only = false; // If true, keep captured taps in Metal session GPU buffer with zero CPU readback
 };
 
 // Per-session mutable KV & recurrence state owned by a ComputeBackend
@@ -97,6 +98,7 @@ public:
     virtual bool init_dflash2_gpu(const Dflash2Drafter& /*df*/, std::string& /*err*/) { return false; }
     virtual void reset_dflash2_gpu() {}
     virtual bool dflash2_commit_gpu(const float* /*taps*/, int /*n_tokens*/, int /*pos0*/, std::string& /*err*/) { return false; }
+    virtual bool dflash2_commit_session_taps_gpu(SessionHandle& /*session*/, int /*n_tokens*/, int /*pos0*/, std::string& /*err*/) { return false; }
     virtual bool dflash2_draft_gpu(
         int32_t /*anchor*/,
         int /*pos*/,

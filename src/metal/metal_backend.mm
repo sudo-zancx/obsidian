@@ -193,6 +193,12 @@ struct TapCopyParams {
     uint32_t n_targets;
 };
 
+struct MoeBucketParams {
+    uint32_t T;
+    uint32_t k_experts;
+    uint32_t n_experts;
+};
+
 // DFlash2 GPU Metal parameter structs (matching dflash2.metal byte-for-byte)
 struct DflashGemmParams {
     uint64_t w_off;
@@ -411,6 +417,7 @@ struct MetalSession : public SessionHandle {
     id<MTLBuffer> idx_scores = nil, sel_ids = nil, attn_out = nil;
     id<MTLBuffer> router_logits = nil, top_ids = nil, top_w = nil;
     id<MTLBuffer> shexp_gate = nil, shexp_up = nil, shexp_out = nil, ff_act = nil;
+    id<MTLBuffer> moe_n_active = nil, moe_active_exp = nil, moe_bucket_off = nil, moe_bucket_tok = nil, moe_bucket_slot = nil, exp_parts_b = nil;
     id<MTLBuffer> logits_buf = nil; // [8 * vocab_size * 4] for batched verify (or 1 row for decode)
     id<MTLBuffer> taps_buf = nil;   // [kMaxBatch * 8 * n_embd * 4]
 
@@ -495,6 +502,12 @@ struct MetalSession : public SessionHandle {
         shexp_up      = alloc_shared(dev, B * static_cast<uint64_t>(cfg.shared_ff) * 4, "shexp_up");
         shexp_out     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_embd) * 4, "shexp_out");
         ff_act        = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * cfg.moe_ff * 4, "ff_act");
+        moe_n_active    = alloc_shared(dev, 64, "moe_n_active");
+        moe_active_exp  = alloc_shared(dev, static_cast<uint64_t>(cfg.n_experts) * 4, "moe_active_exp");
+        moe_bucket_off  = alloc_shared(dev, static_cast<uint64_t>(cfg.n_experts + 1) * 4, "moe_bucket_off");
+        moe_bucket_tok  = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * 4, "moe_bucket_tok");
+        moe_bucket_slot = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * 4, "moe_bucket_slot");
+        exp_parts_b     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * cfg.n_embd * 4, "exp_parts_b");
         logits_buf    = alloc_shared(dev, 8ull * static_cast<uint64_t>(cfg.vocab_size) * 4, "logits_b");
         taps_buf      = alloc_shared(dev, B * 8ull * static_cast<uint64_t>(cfg.n_embd) * 4, "taps_b");
         return true;
@@ -611,11 +624,17 @@ public:
             if (!make_pso("shared_expert_gate_batched",   pso_shexp_gate_b_)) return false;
             if (!make_pso("nvfp4_moe_batched_gu",         pso_moe_gu_b_))     return false;
             if (!make_pso("nvfp4_moe_batched_down",       pso_moe_down_b_))   return false;
+            if (!make_pso("moe_build_expert_buckets",     pso_moe_buckets_))  return false;
+            if (!make_pso("nvfp4_moe_grouped_gu_mma",     pso_moe_grp_gu_))   return false;
+            if (!make_pso("nvfp4_moe_grouped_down_mma",   pso_moe_grp_down_)) return false;
+            if (!make_pso("moe_combine_batched",          pso_moe_combine_))  return false;
             if (!make_pso("copy_tap_rows_batched",        pso_tap_copy_b_))   return false;
 
-            // GPU DFlash2 speculative drafter PSOs
+            // GPU DFlash2 speculative drafter PSOs (scalar + hardware simdgroup_matrix MMA)
             if (!make_pso("dflash2_gemm_q8_0",            pso_df_q8_))        return false;
             if (!make_pso("dflash2_gemm_bf16",            pso_df_bf16_))      return false;
+            if (!make_pso("dflash2_gemm_q8_0_mma",        pso_df_q8_mma_))    return false;
+            if (!make_pso("dflash2_gemm_bf16_mma",        pso_df_bf16_mma_))  return false;
             if (!make_pso("dflash2_embed_block",          pso_df_embed_))     return false;
             if (!make_pso("dflash2_rms_norm_bf16",        pso_df_norm_))      return false;
             if (!make_pso("dflash2_dyn_conv2",            pso_df_conv2_))     return false;
@@ -874,8 +893,8 @@ public:
                 // Half 1: Attention / GDN mixer
                 enc_gr_read(lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up, &lw.hc_attn_inject);
 
-                // DFlash2 tap capture directly on GPU
-                if (taps && taps->out_taps && taps->target_layers) {
+                // DFlash2 tap capture directly on GPU (supports zero-readback gpu_only mode!)
+                if (taps && (taps->out_taps || taps->gpu_only) && taps->target_layers) {
                     for (int k = 0; k < taps->n_targets; ++k) {
                         if (taps->target_layers[k] + 1 == l) {
                             TapCopyParams tcp{uint32_t(T), H, uint32_t(k), uint32_t(taps->n_targets)};
@@ -1091,7 +1110,7 @@ public:
                     dispatch(pso_shexp_gate_b_, MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
                 }
 
-                // Routed NVFP4 experts
+                // Routed NVFP4 experts (single-token fused, small-batch direct, or T>=4 grouped simdgroup_matrix MMA!)
                 if (T == 1) {
                     MoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used)};
                     [enc setBuffer:buf_experts_ offset:0 atIndex:0];
@@ -1109,7 +1128,7 @@ public:
                     [enc setBuffer:s.block_out  offset:0 atIndex:5];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:6];
                     dispatch(pso_moe_down_, MTLSizeMake(H / 4, 1, 1), MTLSizeMake(128, 1, 1));
-                } else {
+                } else if (T < 4) {
                     BatchedMoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, uint32_t(T), H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used)};
                     [enc setBuffer:buf_experts_ offset:0 atIndex:0];
                     [enc setBuffer:s.mixed      offset:0 atIndex:1];
@@ -1126,6 +1145,49 @@ public:
                     [enc setBuffer:s.block_out  offset:0 atIndex:5];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:6];
                     dispatch(pso_moe_down_b_, MTLSizeMake(H / 4, T, 1), MTLSizeMake(128, 1, 1));
+                } else {
+                    // T >= 4 (speculative verify W=8 & prefill T=32): compact unique active experts & run hardware MMA!
+                    MoeBucketParams bp{uint32_t(T), uint32_t(cfg.n_experts_used), uint32_t(cfg.n_experts)};
+                    [enc setBuffer:s.top_ids         offset:0 atIndex:0];
+                    [enc setBuffer:s.moe_n_active    offset:0 atIndex:1];
+                    [enc setBuffer:s.moe_active_exp  offset:0 atIndex:2];
+                    [enc setBuffer:s.moe_bucket_off  offset:0 atIndex:3];
+                    [enc setBuffer:s.moe_bucket_tok  offset:0 atIndex:4];
+                    [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:5];
+                    [enc setBytes:&bp length:sizeof(bp) atIndex:6];
+                    dispatch(pso_moe_buckets_, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+
+                    const int max_active = std::min(cfg.n_experts, T * cfg.n_experts_used);
+                    BatchedMoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, uint32_t(T), H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used)};
+
+                    [enc setBuffer:buf_experts_      offset:0 atIndex:0];
+                    [enc setBuffer:s.mixed           offset:0 atIndex:1];
+                    [enc setBuffer:s.moe_n_active    offset:0 atIndex:2];
+                    [enc setBuffer:s.moe_active_exp  offset:0 atIndex:3];
+                    [enc setBuffer:s.moe_bucket_off  offset:0 atIndex:4];
+                    [enc setBuffer:s.moe_bucket_tok  offset:0 atIndex:5];
+                    [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
+                    [enc setBuffer:s.ff_act          offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    dispatch(pso_moe_grp_gu_, MTLSizeMake(cfg.moe_ff / 16, max_active, 1), MTLSizeMake(128, 1, 1));
+
+                    [enc setBuffer:buf_experts_      offset:0 atIndex:0];
+                    [enc setBuffer:s.ff_act          offset:0 atIndex:1];
+                    [enc setBuffer:s.moe_n_active    offset:0 atIndex:2];
+                    [enc setBuffer:s.moe_active_exp  offset:0 atIndex:3];
+                    [enc setBuffer:s.moe_bucket_off  offset:0 atIndex:4];
+                    [enc setBuffer:s.moe_bucket_tok  offset:0 atIndex:5];
+                    [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
+                    [enc setBuffer:s.exp_parts_b     offset:0 atIndex:7];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:8];
+                    dispatch(pso_moe_grp_down_, MTLSizeMake(H / 16, max_active, 1), MTLSizeMake(128, 1, 1));
+
+                    [enc setBuffer:s.exp_parts_b offset:0 atIndex:0];
+                    [enc setBuffer:s.top_w       offset:0 atIndex:1];
+                    [enc setBuffer:s.shexp_out   offset:0 atIndex:2];
+                    [enc setBuffer:s.block_out   offset:0 atIndex:3];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:4];
+                    dispatch(pso_moe_combine_, MTLSizeMake(H / 256, T, 1), MTLSizeMake(256, 1, 1));
                 }
 
                 enc_gr_write();
@@ -1158,7 +1220,7 @@ public:
                 const size_t n_rows = emit_all_logits ? static_cast<size_t>(T) : 1u;
                 std::memcpy(out_logits, s.logits_buf.contents, n_rows * static_cast<size_t>(cfg.vocab_size) * sizeof(float));
             }
-            if (taps && taps->out_taps && taps->n_targets > 0) {
+            if (taps && !taps->gpu_only && taps->out_taps && taps->n_targets > 0) {
                 const int copy_rows = std::min(T, taps->max_rows);
                 const size_t bytes = static_cast<size_t>(copy_rows) * static_cast<size_t>(taps->n_targets) * H * sizeof(float);
                 std::memcpy(taps->out_taps, s.taps_buf.contents, bytes);
@@ -1459,13 +1521,12 @@ public:
         for (auto b : df_ring_v_) if (b) std::memset(b.contents, 0, b.length);
     }
 
-    bool dflash2_commit_gpu(const float* taps, int n_tokens, int pos0, std::string& err) override {
+    bool dflash2_commit_buffer_gpu(id<MTLBuffer> taps_buf, int n_tokens, int pos0, std::string& err) {
         @autoreleasepool {
-            if (!df_ || !taps || n_tokens <= 0) return true;
+            if (!df_ || !taps_buf || n_tokens <= 0) return true;
             const auto& dc = df_->config();
             const uint32_t N = static_cast<uint32_t>(model_->config().n_embd);
             const uint32_t K_fc = static_cast<uint32_t>(df_->tap_dim());
-            const uint32_t KV = static_cast<uint32_t>(dc.n_kv * dc.head_dim);
             const int cap = df_->ring_cap();
 
             if (!df_has_committed_) { df_min_pos_ = pos0; df_has_committed_ = true; }
@@ -1473,9 +1534,7 @@ public:
 
             for (int off = 0; off < n_tokens; off += 64) {
                 const int chunk = std::min(64, n_tokens - off);
-                std::memcpy(df_taps_in_.contents,
-                            taps + static_cast<size_t>(off) * K_fc,
-                            static_cast<size_t>(chunk) * K_fc * sizeof(float));
+                const uint64_t taps_byte_off = static_cast<uint64_t>(off) * K_fc * sizeof(float);
 
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -1486,11 +1545,16 @@ public:
                     [enc setBuffer:X offset:x_off atIndex:1];
                     [enc setBuffer:Y offset:0 atIndex:2];
                     [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-                    [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
-                    [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (T >= 4) {
+                        [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_mma_ : pso_df_bf16_mma_)];
+                        [enc dispatchThreadgroups:MTLSizeMake((m.rows + 31) / 32, (T + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
+                        [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 };
 
-                enc_df_mat(df_->fc_mat(), df_taps_in_, 0, df_ctx_, chunk);
+                enc_df_mat(df_->fc_mat(), taps_buf, taps_byte_off, df_ctx_, chunk);
 
                 DflashNormParams np{df_->hidden_norm_off(), uint32_t(chunk), N, dc.eps};
                 [enc setBuffer:df_ctx_         offset:0 atIndex:0];
@@ -1525,9 +1589,29 @@ public:
                     return false;
                 }
             }
-            (void)KV;
             return true;
         }
+    }
+
+    bool dflash2_commit_gpu(const float* taps, int n_tokens, int pos0, std::string& err) override {
+        @autoreleasepool {
+            if (!df_ || !taps || n_tokens <= 0) return true;
+            const uint32_t K_fc = static_cast<uint32_t>(df_->tap_dim());
+            for (int off = 0; off < n_tokens; off += 64) {
+                const int chunk = std::min(64, n_tokens - off);
+                std::memcpy(df_taps_in_.contents,
+                            taps + static_cast<size_t>(off) * K_fc,
+                            static_cast<size_t>(chunk) * K_fc * sizeof(float));
+                if (!dflash2_commit_buffer_gpu(df_taps_in_, chunk, pos0 + off, err)) return false;
+            }
+            return true;
+        }
+    }
+
+    // Zero-readback GPU commit: consumes taps directly from MetalSession::taps_buf on GPU!
+    bool dflash2_commit_session_taps_gpu(SessionHandle& handle, int n_tokens, int pos0, std::string& err) override {
+        auto& s = static_cast<MetalSession&>(handle);
+        return dflash2_commit_buffer_gpu(s.taps_buf, n_tokens, pos0, err);
     }
 
     bool dflash2_draft_gpu(
@@ -1566,8 +1650,13 @@ public:
                 [enc setBuffer:X offset:x_off atIndex:1];
                 [enc setBuffer:Y offset:0 atIndex:2];
                 [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-                [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
-                [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (T >= 4u) {
+                    [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_mma_ : pso_df_bf16_mma_)];
+                    [enc dispatchThreadgroups:MTLSizeMake((m.rows + 31) / 32, (T + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
+                    [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             };
 
             // 1. Embed [anchor, mask x (B-1)]
@@ -1797,6 +1886,10 @@ private:
     id<MTLComputePipelineState> pso_shexp_gate_b_ = nil;
     id<MTLComputePipelineState> pso_moe_gu_b_ = nil;
     id<MTLComputePipelineState> pso_moe_down_b_ = nil;
+    id<MTLComputePipelineState> pso_moe_buckets_ = nil;
+    id<MTLComputePipelineState> pso_moe_grp_gu_ = nil;
+    id<MTLComputePipelineState> pso_moe_grp_down_ = nil;
+    id<MTLComputePipelineState> pso_moe_combine_ = nil;
     id<MTLComputePipelineState> pso_tap_copy_b_ = nil;
 
     // GPU DFlash2 PSOs & buffers
@@ -1814,6 +1907,8 @@ private:
     id<MTLBuffer> df_out_ids_ = nil, df_out_conf_ = nil;
     id<MTLComputePipelineState> pso_df_q8_ = nil;
     id<MTLComputePipelineState> pso_df_bf16_ = nil;
+    id<MTLComputePipelineState> pso_df_q8_mma_ = nil;
+    id<MTLComputePipelineState> pso_df_bf16_mma_ = nil;
     id<MTLComputePipelineState> pso_df_embed_ = nil;
     id<MTLComputePipelineState> pso_df_norm_ = nil;
     id<MTLComputePipelineState> pso_df_conv2_ = nil;

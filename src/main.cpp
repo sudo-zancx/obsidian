@@ -1,6 +1,7 @@
 #include "obsidian/config.hpp"
 #include "obsidian/engine.hpp"
 #include "obsidian/server.hpp"
+#include "obsidian/vision.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@ static void print_usage() {
         "Obsidian - Apple Silicon Metal Inference Engine (.basalt v2 native)\n"
         "Usage:\n"
         "  obsidian inspect <model.basalt>\n"
+        "  obsidian vision  <model.basalt> [--image file.ppm|file.bmp]\n"
         "  obsidian run     <model.basalt> --prompt \"...\" [options]\n"
         "  obsidian serve   [<model.basalt>] [--config configs/m5max_36gb.json] [options]\n"
         "\nOptions:\n"
@@ -22,6 +24,7 @@ static void print_usage() {
         "  --profile 36g|48g|64g|auto  Apple Silicon memory profile (default: auto)\n"
         "  --kv nvfp4|int8|fp16     KV cache quantization (default: nvfp4)\n"
         "  --ctx <N>                Max context length (default: 524288)\n"
+        "  --slots <N>              Concurrent prefix-cached KV slots (default: 2)\n"
         "  --dflash2 / --no-dflash2 Enable/disable DFlash2 block-8 speculative drafter (default: on)\n"
         "  --host <addr>            Server bind host (default: 127.0.0.1)\n"
         "  --port <N>               Server port (default: 8089)\n"
@@ -85,6 +88,48 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "vision") {
+        if (argc < 3) { print_usage(); return 1; }
+        BasaltFile bf;
+        std::string err;
+        if (!bf.open(argv[2], err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        VisionEncoder ve;
+        if (!ve.load_from_basalt(bf, 0, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        const auto& vc = ve.config();
+        std::printf("Vision mmproj loaded (%zu tensors, %.1f MiB):\n",
+                    ve.tensor_count(), static_cast<double>(ve.mmproj_bytes()) / double(1ull << 20));
+        std::printf("  projector=%s | layers=%d | embd=%d | ffn=%d | heads=%d | patch=%d | merge=%d | proj=%d\n",
+                    vc.projector_type.c_str(), vc.layers, vc.embd, vc.ffn, vc.heads, vc.patch_size, vc.merge_size, vc.proj_dim);
+        std::string img_path;
+        for (int i = 3; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--image") img_path = argv[i + 1];
+        }
+        if (!img_path.empty()) {
+            RgbImage img;
+            if (!load_rgb_image_file(img_path, img, err)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            EncodedImage enc;
+            if (!ve.encode_rgb(img, enc, err, 65536)) {
+                std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 1;
+            }
+            double l2 = 0.0;
+            for (float v : enc.embeddings) l2 += static_cast<double>(v) * static_cast<double>(v);
+            std::printf("Encoded %s (%dx%d -> grid %dx%d -> %d visual tokens x %d, L2=%.3f)\n",
+                        img_path.c_str(), img.width, img.height, enc.grid_w, enc.grid_h,
+                        enc.n_tokens, vc.proj_dim, std::sqrt(l2 / std::max<size_t>(1, enc.embeddings.size())));
+        }
+        return 0;
+    }
+
     RunConfig rc;
     std::string prompt_str = "Hello! Explain in one sentence why Apple Silicon Unified Memory is great for Mixture-of-Experts models.";
     SamplingParams sp;
@@ -116,6 +161,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile" && i + 1 < argc) { rc.profile = parse_profile(argv[++i]); }
         else if (a == "--kv" && i + 1 < argc) { rc.kv_format = parse_kv(argv[++i]); }
         else if (a == "--ctx" && i + 1 < argc) { rc.max_ctx = std::atoi(argv[++i]); }
+        else if (a == "--slots" && i + 1 < argc) { rc.slots = std::atoi(argv[++i]); }
         else if (a == "--max-tokens" && i + 1 < argc) { sp.max_tokens = std::atoi(argv[++i]); }
         else if (a == "--temp" && i + 1 < argc) { sp.temperature = std::strtof(argv[++i], nullptr); if (sp.temperature <= 0.0f) sp.greedy = true; }
         else if (a == "--greedy") { sp.greedy = true; sp.temperature = 0.0f; }
@@ -139,7 +185,7 @@ int main(int argc, char** argv) {
     std::string err;
     std::printf("[obsidian] Loading %s ...\n", rc.model_path.c_str());
     std::fflush(stdout);
-    if (!engine.init(rc.model_path, rc.profile, rc.max_ctx, rc.kv_format, rc.force_cpu, rc.cpu_threads, err, rc.use_dflash2)) {
+    if (!engine.init(rc.model_path, rc.profile, rc.max_ctx, rc.kv_format, rc.force_cpu, rc.cpu_threads, err, rc.use_dflash2, (cmd == "serve" ? rc.slots : 1))) {
         std::fprintf(stderr, "ERROR: %s\n", err.c_str());
         return 1;
     }

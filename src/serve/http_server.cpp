@@ -182,10 +182,45 @@ bool run_http_server(ObsidianEngine& engine, const ServerConfig& cfg, std::strin
         }
 
         if (path == "/health" || path == "/status") {
+            const auto m = engine.metrics();
             const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"backend\":\""
                 + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
+                + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
+                + ",\"slots\":" + std::to_string(m.num_slots)
                 + ",\"plan\":\"" + json_escape(engine.plan().summary()) + "\"}";
             send_json_resp(cli, 200, "OK", j);
+            close_sock(cli);
+            continue;
+        }
+
+        if (path == "/metrics") {
+            const auto m = engine.metrics();
+            const double pps = m.total_prefill_ms > 0.0 ? (m.total_prompt_tokens * 1000.0 / m.total_prefill_ms) : 0.0;
+            const double tps = m.total_decode_ms > 0.0 ? (m.total_generated_tokens * 1000.0 / m.total_decode_ms) : 0.0;
+            const double spec = m.total_spec_rounds > 0 ? (static_cast<double>(m.total_spec_accepted) / static_cast<double>(m.total_spec_rounds)) : 0.0;
+            const uint64_t ph = engine.model().ple_reader().hits();
+            const uint64_t pm = engine.model().ple_reader().misses();
+            const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
+            std::ostringstream o;
+            o << "{\"engine\":\"obsidian\",\"backend\":\"" << json_escape(engine.backend().name())
+              << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
+              << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
+              << ",\"slots\":" << m.num_slots
+              << ",\"slot_cached_tokens\":[";
+            for (size_t i = 0; i < m.slot_cached_tokens.size(); ++i) {
+                if (i > 0) o << ",";
+                o << m.slot_cached_tokens[i];
+            }
+            o << "],\"kv_mib\":" << (static_cast<double>(m.kv_bytes_used) / double(1ull << 20))
+              << ",\"total_requests\":" << m.total_requests
+              << ",\"total_prompt_tokens\":" << m.total_prompt_tokens
+              << ",\"total_cached_tokens\":" << m.total_cached_tokens
+              << ",\"total_generated_tokens\":" << m.total_generated_tokens
+              << ",\"avg_prefill_tps\":" << pps
+              << ",\"avg_decode_tps\":" << tps
+              << ",\"avg_spec_accepted\":" << spec
+              << ",\"ple_hit_rate\":" << phr << "}";
+            send_json_resp(cli, 200, "OK", o.str());
             close_sock(cli);
             continue;
         }
@@ -272,41 +307,76 @@ bool run_http_server(ObsidianEngine& engine, const ServerConfig& cfg, std::strin
 
             if (stream) {
                 send_sse_headers(cli);
+                int block_idx = 0;
+                bool block_open = false;
+                bool in_think = false;
                 if (is_anthropic) {
                     send_str(cli,
                         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_obsidian\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
                         + json_escape(cfg.served_model) + "\",\"content\":[],\"usage\":{\"input_tokens\":"
                         + std::to_string(ids.size()) + ",\"output_tokens\":0}}}\n\n");
-                    send_str(cli,
-                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
                 }
-                bool in_think = false;
+                auto ensure_block = [&](const char* kind) {
+                    if (!is_anthropic || block_open) return;
+                    if (std::strcmp(kind, "thinking") == 0) {
+                        send_str(cli,
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                            + std::to_string(block_idx) + ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
+                    } else {
+                        send_str(cli,
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                            + std::to_string(block_idx) + ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+                    }
+                    block_open = true;
+                };
+                auto close_block = [&]() {
+                    if (!is_anthropic || !block_open) return;
+                    send_str(cli,
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+                        + std::to_string(block_idx) + "}\n\n");
+                    block_open = false;
+                    block_idx++;
+                };
+
                 engine.generate(ids, sp, [&](int32_t, const std::string& piece) -> bool {
-                    if (piece == "<think>") { in_think = true; return true; }
-                    if (piece == "</think>") { in_think = false; return true; }
-                    if (in_think) {
-                        if (!is_anthropic) {
-                            return send_str(cli,
-                                "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                                + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\""
-                                + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n");
-                        }
+                    if (piece == "<think>") {
+                        in_think = true;
+                        ensure_block("thinking");
                         return true;
                     }
-                    if (is_anthropic) {
-                        return send_str(cli,
-                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\""
-                            + json_escape(piece) + "\"}}\n\n");
-                    } else {
+                    if (piece == "</think>") {
+                        in_think = false;
+                        close_block();
+                        return true;
+                    }
+                    if (in_think) {
+                        if (is_anthropic) {
+                            ensure_block("thinking");
+                            return send_str(cli,
+                                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                                + std::to_string(block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""
+                                + json_escape(piece) + "\"}}\n\n");
+                        }
                         return send_str(cli,
                             "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                            + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+                            + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\""
                             + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n");
                     }
+                    if (is_anthropic) {
+                        ensure_block("text");
+                        return send_str(cli,
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                            + std::to_string(block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\""
+                            + json_escape(piece) + "\"}}\n\n");
+                    }
+                    return send_str(cli,
+                        "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                        + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+                        + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n");
                 }, res, gerr);
 
                 if (is_anthropic) {
-                    send_str(cli, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
+                    close_block();
                     send_str(cli, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\""
                         + res.stop_reason + "\"},\"usage\":{\"output_tokens\":" + std::to_string(res.generated_tokens) + "}}\n\n");
                     send_str(cli, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");

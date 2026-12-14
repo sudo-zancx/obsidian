@@ -567,3 +567,319 @@ kernel void copy_tap_rows_batched(
     if (d >= p.n_embd || t >= p.T) return;
     taps_b[(uint64_t(t) * p.n_targets + p.tap_slot) * p.n_embd + d] = mixed_b[uint64_t(t) * p.n_embd + d];
 }
+
+// ============================================================================
+// Grouped Expert Compaction + Hardware simdgroup_matrix MMA NVFP4 MoE
+// Reads each active expert's NVFP4 weights ONCE across all tokens routed to it!
+// ============================================================================
+
+struct MoeBucketParams {
+    uint32_t T;         // <= 32
+    uint32_t k_experts; // 8
+    uint32_t n_experts; // 256
+};
+
+// Compacts [T, 8] expert assignments into unique active expert buckets in 1 threadgroup (256 threads).
+// Dispatch: grid = (1, 1, 1), threadgroup = (256, 1, 1)
+kernel void moe_build_expert_buckets(
+    device const uint32_t*    top_ids_b      [[buffer(0)]], // [T * 8]
+    device uint32_t*          n_active_out   [[buffer(1)]], // [1]
+    device uint32_t*          active_experts [[buffer(2)]], // [256]
+    device uint32_t*          bucket_offsets [[buffer(3)]], // [257]
+    device uint32_t*          bucket_tokens  [[buffer(4)]], // [T * 8]
+    device uint32_t*          bucket_slots   [[buffer(5)]], // [T * 8]
+    constant MoeBucketParams& p              [[buffer(6)]],
+    uint                      tid            [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint counts[256];
+    threadgroup uint        starts[256];
+    threadgroup atomic_uint cursors[256];
+    threadgroup uint        n_act;
+
+    const uint total_assigns = p.T * p.k_experts;
+    atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total_assigns; i += 256u) {
+        const uint e = top_ids_b[i];
+        if (e < p.n_experts) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint active = 0u;
+        uint off = 0u;
+        for (uint e = 0u; e < p.n_experts; ++e) {
+            const uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+            if (c > 0u) {
+                active_experts[active] = e;
+                bucket_offsets[active] = off;
+                starts[e] = off;
+                atomic_store_explicit(&cursors[e], off, memory_order_relaxed);
+                off += c;
+                active += 1u;
+            } else {
+                starts[e] = 0u;
+                atomic_store_explicit(&cursors[e], 0u, memory_order_relaxed);
+            }
+        }
+        bucket_offsets[active] = off;
+        n_active_out[0] = active;
+        n_act = active;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < total_assigns; i += 256u) {
+        const uint e = top_ids_b[i];
+        if (e < p.n_experts) {
+            const uint pos = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+            bucket_tokens[pos] = i / p.k_experts;
+            bucket_slots[pos]  = i % p.k_experts;
+        }
+    }
+}
+
+// Grouped NVFP4 MoE Gate + Up + SwiGLU using simdgroup_matrix MMA!
+// Each threadgroup handles 16 output rows (n0..n0+15) of 1 active expert `eb` across all `m` tokens in its bucket!
+// Dispatch: grid = (n_ff / 16, min(256, T * k_experts), 1), threadgroup = (128, 1, 1)
+kernel void nvfp4_moe_grouped_gu_mma(
+    device const uchar*        experts_base   [[buffer(0)]],
+    device const float*        mixed_b        [[buffer(1)]], // [T, 2048]
+    device const uint32_t*     n_active_buf   [[buffer(2)]], // [1]
+    device const uint32_t*     active_experts [[buffer(3)]], // [256]
+    device const uint32_t*     bucket_offsets [[buffer(4)]], // [257]
+    device const uint32_t*     bucket_tokens  [[buffer(5)]], // [T * 8]
+    device const uint32_t*     bucket_slots   [[buffer(6)]], // [T * 8]
+    device float*              ff_act_b       [[buffer(7)]], // [T, 8, 512]
+    constant BatchedMoeParams& p              [[buffer(8)]],
+    uint2                      tgid           [[threadgroup_position_in_grid]],
+    uint                       tid            [[thread_index_in_threadgroup]],
+    uint                       sg             [[simdgroup_index_in_threadgroup]])
+{
+    const uint eb = tgid.y;
+    if (eb >= n_active_buf[0]) return;
+
+    const uint n0 = tgid.x * 16u;
+    const uint exp_id = active_experts[eb];
+    const uint b_start = bucket_offsets[eb];
+    const uint b_end   = bucket_offsets[eb + 1u];
+    const uint m_tot   = b_end - b_start;
+
+    const uint64_t gu_row_bytes   = uint64_t(p.n_embd >> 6) * 36u;
+    const uint64_t gu_mat_bytes   = uint64_t(p.n_ff) * gu_row_bytes;
+    const uint64_t down_mat_bytes = uint64_t(p.n_embd) * uint64_t(p.n_ff >> 6) * 36u;
+    device const uchar* blob      = experts_base + p.layer_off + uint64_t(exp_id) * p.blob_bytes;
+    device const float* trailer   = (device const float*)(blob + 2u * gu_mat_bytes + down_mat_bytes);
+    const float s_gate = trailer[0];
+    const float s_up   = trailer[1];
+
+    // Tile dimensions: 16 tokens x 16 output rows x 64 K per NVFP4 block (1 BlockNvfp4 = 64 elems!)
+    threadgroup half  As[16 * 64];  // [16 tokens x 64 K]
+    threadgroup half  Bg[64 * 16];  // [64 K x 16 N] gate
+    threadgroup half  Bu[64 * 16];  // [64 K x 16 N] up
+    threadgroup float Cg[16 * 16];
+    threadgroup float Cu[16 * 16];
+
+    // 4 simdgroups -> 2x2 layout over 16x16 output tile (sg_r = 0 or 8, sg_c = 0 or 8)
+    const uint sg_r = (sg >> 1) * 8u;
+    const uint sg_c = (sg & 1u) * 8u;
+
+    for (uint m0 = 0u; m0 < m_tot; m0 += 16u) {
+        const uint m_cur = min(16u, m_tot - m0);
+        simdgroup_float8x8 acc_g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc_u = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint k0 = 0u; k0 < p.n_embd; k0 += 64u) {
+            const uint blk_i = k0 >> 6;
+            // Load As[16][64] (1024 elems -> 8 per thread)
+            for (uint idx = tid; idx < 1024u; idx += 128u) {
+                const uint r = idx >> 6;
+                const uint c = idx & 63u;
+                half v = half(0.0h);
+                if (r < m_cur) {
+                    const uint tok = bucket_tokens[b_start + m0 + r];
+                    v = half(mixed_b[uint64_t(tok) * p.n_embd + k0 + c]);
+                }
+                As[idx] = v;
+            }
+            // Dequantize 16 rows x 64 K = 1024 elements of Gate and Up ONCE for all m_cur tokens!
+            for (uint idx = tid; idx < 1024u; idx += 128u) {
+                const uint r = idx >> 6;  // 0..15 output row
+                const uint c = idx & 63u; // 0..63 K lane inside BlockNvfp4
+                const uint gn = n0 + r;
+                half vg = half(0.0h), vu = half(0.0h);
+                if (gn < p.n_ff) {
+                    const uint sub = c >> 4;
+                    const uint in_sub = c & 15u;
+                    const uint bj = in_sub & 7u;
+                    const bool hi = (in_sub >= 8u);
+                    device const BlockNvfp4* bg_ptr = (device const BlockNvfp4*)(blob + uint64_t(gn) * gu_row_bytes + blk_i * 36u);
+                    device const BlockNvfp4* bu_ptr = (device const BlockNvfp4*)(blob + gu_mat_bytes + uint64_t(gn) * gu_row_bytes + blk_i * 36u);
+                    const uchar gb = bg_ptr->qs[sub * 8u + bj];
+                    const uchar ub = bu_ptr->qs[sub * 8u + bj];
+                    vg = half(ue4m3_half_to_f32(bg_ptr->d[sub]) * float(kValuesFp4[hi ? (gb >> 4) : (gb & 0x0Fu)]));
+                    vu = half(ue4m3_half_to_f32(bu_ptr->d[sub]) * float(kValuesFp4[hi ? (ub >> 4) : (ub & 0x0Fu)]));
+                }
+                Bg[c * 16u + r] = vg;
+                Bu[c * 16u + r] = vu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 a_f, bg_f, bu_f;
+                simdgroup_load(a_f,  &As[sg_r * 64u + kk], 64);
+                simdgroup_load(bg_f, &Bg[kk * 16u + sg_c], 16);
+                simdgroup_load(bu_f, &Bu[kk * 16u + sg_c], 16);
+                simdgroup_multiply_accumulate(acc_g, a_f, bg_f, acc_g);
+                simdgroup_multiply_accumulate(acc_u, a_f, bu_f, acc_u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc_g, &Cg[sg_r * 16u + sg_c], 16);
+        simdgroup_store(acc_u, &Cu[sg_r * 16u + sg_c], 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            const uint r = idx >> 4;
+            const uint c = idx & 15u;
+            const uint gn = n0 + c;
+            if (r < m_cur && gn < p.n_ff) {
+                const uint tok  = bucket_tokens[b_start + m0 + r];
+                const uint slot = bucket_slots[b_start + m0 + r];
+                const float gv = Cg[idx] * s_gate;
+                const float uv = Cu[idx] * s_up;
+                ff_act_b[(uint64_t(tok) * p.k_experts + slot) * p.n_ff + gn] = silu_f32(gv) * uv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Grouped NVFP4 MoE Down projection using simdgroup_matrix MMA!
+// Writes per-(token, slot) output to exp_parts_b[(tok * 8 + slot) * n_embd + gn].
+// Dispatch: grid = (n_embd / 16, min(256, T * k_experts), 1), threadgroup = (128, 1, 1)
+kernel void nvfp4_moe_grouped_down_mma(
+    device const uchar*        experts_base   [[buffer(0)]],
+    device const float*        ff_act_b       [[buffer(1)]], // [T, 8, 512]
+    device const uint32_t*     n_active_buf   [[buffer(2)]], // [1]
+    device const uint32_t*     active_experts [[buffer(3)]], // [256]
+    device const uint32_t*     bucket_offsets [[buffer(4)]], // [257]
+    device const uint32_t*     bucket_tokens  [[buffer(5)]], // [T * 8]
+    device const uint32_t*     bucket_slots   [[buffer(6)]], // [T * 8]
+    device float*              exp_parts_b    [[buffer(7)]], // [T, 8, 2048]
+    constant BatchedMoeParams& p              [[buffer(8)]],
+    uint2                      tgid           [[threadgroup_position_in_grid]],
+    uint                       tid            [[thread_index_in_threadgroup]],
+    uint                       sg             [[simdgroup_index_in_threadgroup]])
+{
+    const uint eb = tgid.y;
+    if (eb >= n_active_buf[0]) return;
+
+    const uint n0 = tgid.x * 16u;
+    const uint exp_id = active_experts[eb];
+    const uint b_start = bucket_offsets[eb];
+    const uint b_end   = bucket_offsets[eb + 1u];
+    const uint m_tot   = b_end - b_start;
+
+    const uint64_t gu_mat_bytes   = uint64_t(p.n_ff) * uint64_t(p.n_embd >> 6) * 36u;
+    const uint64_t down_row_bytes = uint64_t(p.n_ff >> 6) * 36u;
+    const uint64_t down_mat_bytes = uint64_t(p.n_embd) * down_row_bytes;
+    device const uchar* blob      = experts_base + p.layer_off + uint64_t(exp_id) * p.blob_bytes;
+    device const float* trailer   = (device const float*)(blob + 2u * gu_mat_bytes + down_mat_bytes);
+    const float s_down = trailer[2];
+
+    threadgroup half  As[16 * 64];
+    threadgroup half  Bd[64 * 16];
+    threadgroup float Cd[16 * 16];
+
+    const uint sg_r = (sg >> 1) * 8u;
+    const uint sg_c = (sg & 1u) * 8u;
+
+    for (uint m0 = 0u; m0 < m_tot; m0 += 16u) {
+        const uint m_cur = min(16u, m_tot - m0);
+        simdgroup_float8x8 acc_d = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        for (uint k0 = 0u; k0 < p.n_ff; k0 += 64u) {
+            const uint blk_i = k0 >> 6;
+            for (uint idx = tid; idx < 1024u; idx += 128u) {
+                const uint r = idx >> 6;
+                const uint c = idx & 63u;
+                half v = half(0.0h);
+                if (r < m_cur) {
+                    const uint tok  = bucket_tokens[b_start + m0 + r];
+                    const uint slot = bucket_slots[b_start + m0 + r];
+                    v = half(ff_act_b[(uint64_t(tok) * p.k_experts + slot) * p.n_ff + k0 + c]);
+                }
+                As[idx] = v;
+            }
+            for (uint idx = tid; idx < 1024u; idx += 128u) {
+                const uint r = idx >> 6;
+                const uint c = idx & 63u;
+                const uint gn = n0 + r;
+                half vd = half(0.0h);
+                if (gn < p.n_embd) {
+                    const uint sub = c >> 4;
+                    const uint in_sub = c & 15u;
+                    const uint bj = in_sub & 7u;
+                    const bool hi = (in_sub >= 8u);
+                    device const BlockNvfp4* bd_ptr = (device const BlockNvfp4*)(blob + 2u * gu_mat_bytes + uint64_t(gn) * down_row_bytes + blk_i * 36u);
+                    const uchar db = bd_ptr->qs[sub * 8u + bj];
+                    vd = half(ue4m3_half_to_f32(bd_ptr->d[sub]) * float(kValuesFp4[hi ? (db >> 4) : (db & 0x0Fu)]));
+                }
+                Bd[c * 16u + r] = vd;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_half8x8 a_f, bd_f;
+                simdgroup_load(a_f,  &As[sg_r * 64u + kk], 64);
+                simdgroup_load(bd_f, &Bd[kk * 16u + sg_c], 16);
+                simdgroup_multiply_accumulate(acc_d, a_f, bd_f, acc_d);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        simdgroup_store(acc_d, &Cd[sg_r * 16u + sg_c], 16);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < 256u; idx += 128u) {
+            const uint r = idx >> 4;
+            const uint c = idx & 15u;
+            const uint gn = n0 + c;
+            if (r < m_cur && gn < p.n_embd) {
+                const uint tok  = bucket_tokens[b_start + m0 + r];
+                const uint slot = bucket_slots[b_start + m0 + r];
+                exp_parts_b[(uint64_t(tok) * p.k_experts + slot) * p.n_embd + gn] = Cd[idx] * s_down;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Weighted router combine + shared expert residual across [T, n_embd]
+// Dispatch: grid = (n_embd / 256, T, 1), threadgroup = (256, 1, 1)
+kernel void moe_combine_batched(
+    device const float*        exp_parts_b [[buffer(0)]], // [T, 8, 2048]
+    device const float*        top_w_b     [[buffer(1)]], // [T, 8]
+    device const float*        shexp_b     [[buffer(2)]], // [T, 2048]
+    device float*              out_b       [[buffer(3)]], // [T, 2048]
+    constant BatchedMoeParams& p           [[buffer(4)]],
+    uint2                      gid         [[thread_position_in_grid]])
+{
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= p.n_embd || t >= p.T) return;
+
+    float acc = shexp_b[uint64_t(t) * p.n_embd + d];
+    for (uint s = 0u; s < p.k_experts; ++s) {
+        acc = fma(top_w_b[uint64_t(t) * p.k_experts + s],
+                  exp_parts_b[(uint64_t(t) * p.k_experts + s) * p.n_embd + d],
+                  acc);
+    }
+    out_b[uint64_t(t) * p.n_embd + d] = acc;
+}

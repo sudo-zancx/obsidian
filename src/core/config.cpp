@@ -40,6 +40,7 @@ bool load_run_config_json(const std::string& path, RunConfig& cfg, std::string& 
         else cfg.kv_format = KvFormat::NVFP4;
     }
     if (auto* v = root.get("max_context")) cfg.max_ctx = static_cast<int>(v->as_i64(cfg.max_ctx));
+    if (auto* v = root.get("slots")) cfg.slots = static_cast<int>(v->as_i64(cfg.slots));
     if (auto* v = root.get("dflash2")) cfg.use_dflash2 = v->as_bool(cfg.use_dflash2);
     if (auto* v = root.get("dflash2_block")) cfg.dflash2_block = static_cast<int>(v->as_i64(cfg.dflash2_block));
     if (auto* v = root.get("cpu")) cfg.force_cpu = v->as_bool(cfg.force_cpu);

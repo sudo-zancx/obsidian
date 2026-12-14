@@ -24,6 +24,7 @@ set(CORE_SOURCES
     src/core/tokenizer.cpp
     src/core/engine.cpp
     src/spec/dflash2.cpp
+    src/vision/vision.cpp
     src/cpu/cpu_backend.cpp
     src/serve/http_server.cpp
 )
@@ -33,14 +34,18 @@ target_include_directories(obsidian_core PUBLIC include)
 
 if(MSVC)
     target_compile_options(obsidian_core PRIVATE /O2 /W3 /wd4244 /wd4267 /wd4996)
+    target_compile_options(obsidian_core PUBLIC /arch:AVX2)
     target_link_libraries(obsidian_core PUBLIC ws2_32)
 elseif(WIN32)
     target_compile_options(obsidian_core PRIVATE -O3 -Wall -Wno-sign-compare -Wno-unused-function)
+    target_compile_options(obsidian_core PUBLIC -mavx2 -mfma)
     target_link_libraries(obsidian_core PUBLIC ws2_32)
 else()
     target_compile_options(obsidian_core PRIVATE -O3 -Wall -Wno-sign-compare -Wno-unused-function)
     if(APPLE)
-        target_compile_options(obsidian_core PRIVATE -mcpu=apple-m1)
+        target_compile_options(obsidian_core PUBLIC -mcpu=apple-m1)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(obsidian_core PUBLIC -mavx2 -mfma)
     endif()
     target_link_libraries(obsidian_core PUBLIC pthread)
 endif()
@@ -61,6 +66,7 @@ if(OBSIDIAN_HAS_METAL)
         ple_router
         prefill_gemm
         dflash2
+        vision
     )
     set(AIR_FILES "")
     foreach(SH ${METAL_SHADERS})

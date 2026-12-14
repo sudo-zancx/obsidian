@@ -2,6 +2,9 @@
 #include "obsidian/config.hpp"
 #include "obsidian/model.hpp"
 #include "obsidian/quant.hpp"
+#include "obsidian/session_pool.hpp"
+#include "obsidian/simd_dot.hpp"
+#include "obsidian/vision.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -94,12 +97,12 @@ int main() {
         std::printf("[PASS] PLE n-gram hash & EOS cut\n");
     }
 
-    // 5. Test JSON RunConfig parser
+    // 5. Test JSON RunConfig parser (including slots)
     {
         const char* tmp_path = "obsidian_test_cfg.json";
         {
             std::ofstream ofs(tmp_path);
-            ofs << "{\"model\":\"test.basalt\",\"profile\":\"36g\",\"kv\":\"nvfp4\",\"max_context\":524288,"
+            ofs << "{\"model\":\"test.basalt\",\"profile\":\"36g\",\"kv\":\"nvfp4\",\"max_context\":524288,\"slots\":3,"
                 << "\"dflash2\":true,\"server\":{\"host\":\"127.0.0.1\",\"port\":9090,\"served_model\":\"qwen4\"}}";
         }
         RunConfig rc;
@@ -110,12 +113,106 @@ int main() {
         CHECK(rc.profile == MemProfile::M5_36GB, "config profile");
         CHECK(rc.kv_format == KvFormat::NVFP4, "config kv");
         CHECK(rc.max_ctx == 524288, "config max_ctx");
+        CHECK(rc.slots == 3, "config slots");
         CHECK(rc.use_dflash2, "config dflash2");
         CHECK(rc.server.port == 9090, "config server port");
         std::printf("[PASS] JSON RunConfig loader\n");
     }
 
-    // 6. Test 36GB vs 48GB Apple Silicon M5 Max memory planner
+    // 6. Test AVX2 / NEON SIMD dot products vs exact scalar reference
+    {
+        constexpr int N = 256;
+        float x[N];
+        int8_t wi8[N];
+        uint16_t wbf[N];
+        for (int i = 0; i < N; ++i) {
+            x[i] = std::sin(0.17f * i) * 2.5f;
+            wi8[i] = static_cast<int8_t>((i * 37) % 251 - 125);
+            wbf[i] = f32_to_bf16(std::cos(0.23f * i) * 1.7f);
+        }
+        float ref_i8 = 0.0f, ref_bf = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            ref_i8 += static_cast<float>(wi8[i]) * x[i];
+            ref_bf += bf16_to_f32(wbf[i]) * x[i];
+        }
+        CHECK(std::fabs(dot_i8_simd(wi8, x, N) - ref_i8) < 1e-2f, "SIMD INT8 dot parity");
+        CHECK(std::fabs(dot_bf16_simd(wbf, x, N) - ref_bf) < 1e-3f, "SIMD BF16 dot parity");
+
+        BlockNvfp4 nvb[4];
+        for (int b = 0; b < 4; ++b) {
+            for (int s = 0; s < 4; ++s) nvb[b].d[s] = static_cast<uint8_t>(0x30 + b * 4 + s);
+            for (int j = 0; j < 32; ++j) nvb[b].qs[j] = static_cast<uint8_t>((b * 31 + j * 19) & 0xFF);
+        }
+        float ref_nv = 0.0f;
+        for (int b = 0; b < 4; ++b) {
+            for (int s = 0; s < 4; ++s) {
+                float d = kUe4M3HalfLut.v[nvb[b].d[s]];
+                float sub = 0.0f;
+                for (int j = 0; j < 8; ++j) {
+                    uint8_t byte = nvb[b].qs[s * 8 + j];
+                    sub += kValuesFp4[byte & 0x0Fu] * x[b * 64 + s * 16 + j];
+                    sub += kValuesFp4[byte >> 4]    * x[b * 64 + s * 16 + j + 8];
+                }
+                ref_nv += d * sub;
+            }
+        }
+        const float got_nv = dot_nvfp4_simd(reinterpret_cast<const uint8_t*>(nvb), x, N);
+        CHECK(std::fabs(got_nv - ref_nv) < 1e-2f, "SIMD NVFP4 dot parity");
+
+        BlockQ8_0 q8b[8];
+        for (int b = 0; b < 8; ++b) {
+            q8b[b].d = f32_to_f16(0.05f * (b + 1));
+            for (int j = 0; j < 32; ++j) q8b[b].qs[j] = static_cast<int8_t>((b * 13 + j * 7) % 200 - 100);
+        }
+        float ref_q8 = 0.0f;
+        for (int b = 0; b < 8; ++b) {
+            float d = f16_to_f32(q8b[b].d);
+            for (int j = 0; j < 32; ++j) ref_q8 += d * q8b[b].qs[j] * x[b * 32 + j];
+        }
+        CHECK(std::fabs(dot_q8_0_simd(reinterpret_cast<const uint8_t*>(q8b), x, N) - ref_q8) < 1e-2f, "SIMD Q8_0 dot parity");
+#if defined(OBSIDIAN_SIMD_AVX2)
+        std::printf("[PASS] SIMD AVX2+FMA fast paths (INT8, BF16, NVFP4, Q8_0)\n");
+#elif defined(OBSIDIAN_SIMD_NEON)
+        std::printf("[PASS] SIMD ARM64 NEON fast paths (INT8, BF16, NVFP4, Q8_0)\n");
+#else
+        std::printf("[PASS] Scalar SIMD-compat paths (INT8, BF16, NVFP4, Q8_0)\n");
+#endif
+    }
+
+    // 7. Test Multi-Slot SessionPool longest-prefix match & LRU eviction
+    {
+        std::vector<std::vector<int32_t>> slots = {
+            {1, 2, 3, 4},
+            {1, 2, 3, 4, 5, 6},
+            {9, 9, 9}
+        };
+        std::vector<uint64_t> lru = {10, 20, 5};
+        auto m1 = select_best_slot(slots, lru, {1, 2, 3, 4, 5, 6, 7, 8});
+        CHECK(m1.slot_id == 1 && m1.matched_prefix == 6 && !m1.needed_reset, "longest prefix match picks slot 1");
+        auto m2 = select_best_slot(slots, lru, {42, 43, 44});
+        CHECK(m2.slot_id == 2 && m2.matched_prefix == 0 && m2.needed_reset, "miss evicts LRU slot 2");
+        slots[2].clear();
+        auto m3 = select_best_slot(slots, lru, {42, 43, 44});
+        CHECK(m3.slot_id == 2 && m3.matched_prefix == 0 && !m3.needed_reset, "empty slot reused without reset");
+        std::printf("[PASS] Multi-slot SessionPool longest-prefix + LRU\n");
+    }
+
+    // 8. Test Vision smart-resize, merge-order patch_pos, and bilinear axis_taps
+    {
+        int ow = 0, oh = 0;
+        vision_smart_resize_dims(1920, 1080, 32, 1024, 589824, ow, oh);
+        CHECK((ow % 32) == 0 && (oh % 32) == 0 && ow * oh <= 589824, "vision smart resize bounds");
+        int py = 0, px = 0;
+        vision_patch_pos(5, 8, py, px); // group 1 (gy=0, gx=1), r=1 -> py=0, px=3
+        CHECK(py == 0 && px == 3, "vision merge-order patch_pos");
+        int i0 = 0, i1 = 0;
+        float d = 0.0f;
+        vision_axis_taps(16, 15, i0, i1, d);
+        CHECK(i0 == 47 && i1 == 47 && d == 0.0f, "vision align-corners axis_taps end");
+        std::printf("[PASS] Vision smart-resize (%dx%d), merge-order patch_pos, bilinear taps\n", ow, oh);
+    }
+
+    // 9. Test 36GB vs 48GB Apple Silicon M5 Max memory planner
     {
         ModelConfig cfg;
         auto p36 = plan_memory_for_apple_silicon(cfg, MemProfile::M5_36GB, 524288, KvFormat::NVFP4);
@@ -126,6 +223,6 @@ int main() {
         std::printf("[PASS] M5 Max 48GB plan: %s\n", p48.summary().c_str());
     }
 
-    std::printf("\nALL KERNEL & PLANNER UNIT TESTS PASSED!\n");
+    std::printf("\nALL 9 KERNEL, SIMD, POOL, VISION & PLANNER UNIT TESTS PASSED!\n");
     return 0;
 }

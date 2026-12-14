@@ -3,6 +3,7 @@
   "profile": "48g",
   "kv": "nvfp4",
   "max_context": 1048576,
+  "slots": 4,
   "dflash2": true,
   "dflash2_block": 8,
   "server": {
