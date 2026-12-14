@@ -13,7 +13,7 @@ concurrency:
 jobs:
   macos-apple-silicon-metal:
     name: macOS Apple Silicon (Metal + C++20)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
