@@ -42,10 +42,15 @@ bool ObsidianEngine::init(
     if (!session_) return false;
 
     use_dflash2_ = false;
+    dflash2_gpu_ = false;
     if (enable_dflash2) {
         std::string derr;
         if (dflash2_.load(model_, cpu_threads, derr)) {
             use_dflash2_ = true;
+            std::string gerr;
+            if (backend_->init_dflash2_gpu(dflash2_, gerr)) {
+                dflash2_gpu_ = true;
+            }
         } else {
             std::fprintf(stderr, "[obsidian] dflash2 disabled: %s\n", derr.c_str());
         }
@@ -60,6 +65,7 @@ void ObsidianEngine::clear_session() {
     std::lock_guard<std::mutex> lk(mu_);
     if (session_) session_->reset();
     if (dflash2_.loaded()) dflash2_.reset();
+    if (dflash2_gpu_) backend_->reset_dflash2_gpu();
     cached_tokens_.clear();
 }
 
@@ -161,6 +167,7 @@ bool ObsidianEngine::generate(
     if (common != cached_tokens_.size()) {
         session_->reset();
         if (dflash2_.loaded()) dflash2_.reset();
+        if (dflash2_gpu_) backend_->reset_dflash2_gpu();
         cached_tokens_.clear();
         common = 0;
     }
@@ -199,7 +206,15 @@ bool ObsidianEngine::generate(
 
     if (spec_on && tap_rows > 0) {
         const auto td0 = std::chrono::steady_clock::now();
-        dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
+        if (dflash2_gpu_) {
+            std::string gerr;
+            if (!backend_->dflash2_commit_gpu(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows, gerr)) {
+                err = gerr;
+                return false;
+            }
+        } else {
+            dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
+        }
         out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     }
 
@@ -284,7 +299,17 @@ bool ObsidianEngine::generate(
             }
 
             const auto td0 = std::chrono::steady_clock::now();
-            dflash2_.draft(anchor, pos0, draft_ids, draft_conf);
+            if (dflash2_gpu_) {
+                dflash2_.note_context_tokens(&anchor, 1);
+                const auto& av = dflash2_.active_vocab();
+                std::string gerr;
+                if (!backend_->dflash2_draft_gpu(anchor, pos0, av.empty() ? nullptr : av.data(), static_cast<int>(av.size()), draft_ids, draft_conf, gerr)) {
+                    err = gerr;
+                    return false;
+                }
+            } else {
+                dflash2_.draft(anchor, pos0, draft_ids, draft_conf);
+            }
             out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
             cand[0] = anchor;
@@ -329,7 +354,15 @@ bool ObsidianEngine::generate(
 
             if (!finished && accepted > 0) {
                 const auto tc0 = std::chrono::steady_clock::now();
-                dflash2_.commit(verify_taps_buf.data(), accepted, pos0);
+                if (dflash2_gpu_) {
+                    std::string gerr;
+                    if (!backend_->dflash2_commit_gpu(verify_taps_buf.data(), accepted, pos0, gerr)) {
+                        err = gerr;
+                        return false;
+                    }
+                } else {
+                    dflash2_.commit(verify_taps_buf.data(), accepted, pos0);
+                }
                 out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
             }
             anchor = next_anchor;

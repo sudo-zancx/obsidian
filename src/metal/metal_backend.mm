@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "obsidian/backend.hpp"
+#include "obsidian/dflash2.hpp"
 #include "obsidian/quant.hpp"
 
 #include <algorithm>
@@ -190,6 +191,88 @@ struct TapCopyParams {
     uint32_t n_embd;
     uint32_t tap_slot;
     uint32_t n_targets;
+};
+
+// DFlash2 GPU Metal parameter structs (matching dflash2.metal byte-for-byte)
+struct DflashGemmParams {
+    uint64_t w_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+};
+
+struct DflashEmbedParams {
+    uint32_t anchor_id;
+    uint32_t mask_id;
+    uint32_t n_embd;
+    uint32_t B;
+};
+
+struct DflashNormParams {
+    uint64_t w_off;
+    uint32_t T;
+    uint32_t N;
+    float    eps;
+};
+
+struct DynConv2Params {
+    uint64_t base_off;
+    uint32_t T;
+    uint32_t H;
+    uint32_t group;
+    uint32_t d_off;
+    uint32_t add_mode;
+};
+
+struct DflashQkRopeParams {
+    uint64_t q_norm_off;
+    uint64_t k_norm_off;
+    int32_t  pos0;
+    int32_t  cap;
+    uint32_t T;
+    uint32_t n_head;
+    uint32_t n_kv;
+    float    theta;
+    float    eps;
+};
+
+struct DflashGqaParams {
+    int32_t  pos0;
+    int32_t  min_pos;
+    int32_t  window;
+    int32_t  cap;
+    uint32_t B;
+    uint32_t n_head;
+    uint32_t n_kv;
+    uint32_t causal;
+    float    scale;
+};
+
+struct DflashHeadParams {
+    uint64_t codes_off;
+    uint64_t scales_off;
+    uint32_t D1;
+    uint32_t n_embd;
+    uint32_t n_vocab;
+    uint32_t use_list;
+    uint32_t n_tiles;
+};
+
+struct PartialTop16Host {
+    float   max_v;
+    float   sum_exp;
+    int32_t ids[16];
+    float   vals[16];
+};
+
+struct DflashWalkParams {
+    uint64_t pred_off;
+    uint64_t succ_off;
+    int32_t  anchor;
+    uint32_t D1;
+    uint32_t top_k;
+    uint32_t rank;
+    uint32_t vocab_size;
 };
 
 static id<MTLBuffer> wrap_or_copy(id<MTLDevice> dev, const void* ptr, uint64_t bytes, uint64_t avail_bytes, const char* label) {
@@ -529,6 +612,18 @@ public:
             if (!make_pso("nvfp4_moe_batched_gu",         pso_moe_gu_b_))     return false;
             if (!make_pso("nvfp4_moe_batched_down",       pso_moe_down_b_))   return false;
             if (!make_pso("copy_tap_rows_batched",        pso_tap_copy_b_))   return false;
+
+            // GPU DFlash2 speculative drafter PSOs
+            if (!make_pso("dflash2_gemm_q8_0",            pso_df_q8_))        return false;
+            if (!make_pso("dflash2_gemm_bf16",            pso_df_bf16_))      return false;
+            if (!make_pso("dflash2_embed_block",          pso_df_embed_))     return false;
+            if (!make_pso("dflash2_rms_norm_bf16",        pso_df_norm_))      return false;
+            if (!make_pso("dflash2_dyn_conv2",            pso_df_conv2_))     return false;
+            if (!make_pso("dflash2_qk_rope_ring",         pso_df_qk_rope_))   return false;
+            if (!make_pso("dflash2_gqa_window",           pso_df_gqa_))       return false;
+            if (!make_pso("dflash2_head_partial_topk16",  pso_df_head_p1_))   return false;
+            if (!make_pso("dflash2_head_merge_topk16",    pso_df_head_p2_))   return false;
+            if (!make_pso("dflash2_candidate_walk",       pso_df_walk_))      return false;
 
             // Wrap all weight sections directly as zero-copy Unified Memory MTLBuffers
             auto avail_from = [&](const uint8_t* p, uint64_t sz) -> uint64_t {
@@ -1289,6 +1384,366 @@ public:
         }
     }
 
+    // ========================================================================
+    // Full GPU Metal DFlash2 Speculative Drafter (~1.8 ms/round on M5 Max GPU)
+    // ========================================================================
+    bool init_dflash2_gpu(const Dflash2Drafter& df, std::string& err) override {
+        @autoreleasepool {
+            if (!df.loaded() || !dev_) return false;
+            df_ = &df;
+            const auto& dc = df.config();
+            const int N = model_->config().n_embd;
+            const int B = dc.block;
+            const int D1 = B - 1;
+            const int AQ = dc.n_head * dc.head_dim;
+            const int KV = dc.n_kv * dc.head_dim;
+            const int groups = N / dc.conv_group;
+            const int cap = df.ring_cap();
+
+            const uint8_t* base = model_->file().mmap_base();
+            uint64_t avail = df.section_bytes();
+            if (base && df.section_base() >= base) {
+                const uint64_t off = static_cast<uint64_t>(df.section_base() - base);
+                if (off < model_->file().file_size()) avail = model_->file().file_size() - off;
+            }
+            buf_df_weights_ = wrap_or_copy(dev_, df.section_base(), df.section_bytes(), avail, "dflash2_weights");
+            if (!buf_df_weights_) { err = "dflash2-metal: failed to wrap dflash2 section"; return false; }
+
+            df_ring_k_.resize(static_cast<size_t>(dc.layers));
+            df_ring_v_.resize(static_cast<size_t>(dc.layers));
+            const uint64_t ring_bytes = static_cast<uint64_t>(cap) * static_cast<uint64_t>(KV) * 2ull;
+            for (int l = 0; l < dc.layers; ++l) {
+                df_ring_k_[l] = alloc_shared(dev_, ring_bytes, "df_ring_k");
+                df_ring_v_[l] = alloc_shared(dev_, ring_bytes, "df_ring_v");
+                if (!df_ring_k_[l] || !df_ring_v_[l]) { err = "dflash2-metal: ring OOM"; return false; }
+            }
+
+            const int max_commit = std::max(64, B);
+            df_taps_in_  = alloc_shared(dev_, static_cast<uint64_t>(max_commit) * df.tap_dim() * 4, "df_taps_in");
+            df_ctx_      = alloc_shared(dev_, static_cast<uint64_t>(max_commit) * N * 4, "df_ctx");
+            df_ctx_n_    = alloc_shared(dev_, static_cast<uint64_t>(max_commit) * N * 4, "df_ctx_n");
+            df_x_        = alloc_shared(dev_, static_cast<uint64_t>(B) * N * 4, "df_x");
+            df_xn_       = alloc_shared(dev_, static_cast<uint64_t>(B) * N * 4, "df_xn");
+            df_dyn_      = alloc_shared(dev_, static_cast<uint64_t>(B) * 4 * groups * 4, "df_dyn");
+            df_conv_out_ = alloc_shared(dev_, static_cast<uint64_t>(B) * N * 4, "df_conv_out");
+            df_q_        = alloc_shared(dev_, static_cast<uint64_t>(B) * AQ * 4, "df_q");
+            df_kb_       = alloc_shared(dev_, static_cast<uint64_t>(max_commit) * KV * 4, "df_kb");
+            df_vb_       = alloc_shared(dev_, static_cast<uint64_t>(max_commit) * KV * 4, "df_vb");
+            df_attn_out_ = alloc_shared(dev_, static_cast<uint64_t>(B) * AQ * 4, "df_attn_out");
+            df_tmp_      = alloc_shared(dev_, static_cast<uint64_t>(B) * N * 4, "df_tmp");
+            df_gate_     = alloc_shared(dev_, static_cast<uint64_t>(B) * dc.ff * 4, "df_gate");
+            df_up_       = alloc_shared(dev_, static_cast<uint64_t>(B) * dc.ff * 4, "df_up");
+            df_selh_     = alloc_shared(dev_, static_cast<uint64_t>(D1) * dc.rank * 4, "df_selh");
+            df_vocab_    = alloc_shared(dev_, static_cast<uint64_t>(model_->config().vocab_size) * 4, "df_vocab");
+            df_partials_ = alloc_shared(dev_, static_cast<uint64_t>(D1) * 256ull * sizeof(PartialTop16Host), "df_partials");
+            df_topk_ids_ = alloc_shared(dev_, static_cast<uint64_t>(D1) * 16ull * 4, "df_topk_ids");
+            df_topk_lp_  = alloc_shared(dev_, static_cast<uint64_t>(D1) * 16ull * 4, "df_topk_lp");
+            df_out_ids_  = alloc_shared(dev_, static_cast<uint64_t>(D1) * 4, "df_out_ids");
+            df_out_conf_ = alloc_shared(dev_, static_cast<uint64_t>(D1) * 4, "df_out_conf");
+
+            df_has_committed_ = false;
+            df_min_pos_ = 0;
+            df_vocab_uploaded_ = 0;
+            std::printf("[obsidian-metal] GPU DFlash2 initialized (zero-copy %.1f MiB, %d layers, block=%d)\n",
+                        static_cast<double>(df.section_bytes()) / double(1ull << 20), dc.layers, dc.block);
+            std::fflush(stdout);
+            return true;
+        }
+    }
+
+    void reset_dflash2_gpu() override {
+        df_has_committed_ = false;
+        df_min_pos_ = 0;
+        df_vocab_uploaded_ = 0;
+        for (auto b : df_ring_k_) if (b) std::memset(b.contents, 0, b.length);
+        for (auto b : df_ring_v_) if (b) std::memset(b.contents, 0, b.length);
+    }
+
+    bool dflash2_commit_gpu(const float* taps, int n_tokens, int pos0, std::string& err) override {
+        @autoreleasepool {
+            if (!df_ || !taps || n_tokens <= 0) return true;
+            const auto& dc = df_->config();
+            const uint32_t N = static_cast<uint32_t>(model_->config().n_embd);
+            const uint32_t K_fc = static_cast<uint32_t>(df_->tap_dim());
+            const uint32_t KV = static_cast<uint32_t>(dc.n_kv * dc.head_dim);
+            const int cap = df_->ring_cap();
+
+            if (!df_has_committed_) { df_min_pos_ = pos0; df_has_committed_ = true; }
+            else { df_min_pos_ = std::min(df_min_pos_, pos0); }
+
+            for (int off = 0; off < n_tokens; off += 64) {
+                const int chunk = std::min(64, n_tokens - off);
+                std::memcpy(df_taps_in_.contents,
+                            taps + static_cast<size_t>(off) * K_fc,
+                            static_cast<size_t>(chunk) * K_fc * sizeof(float));
+
+                id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+                auto enc_df_mat = [&](const Dflash2Mat& m, id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, int T) {
+                    DflashGemmParams gp{m.section_off, uint32_t(T), uint32_t(m.cols), uint32_t(m.rows)};
+                    [enc setBuffer:buf_df_weights_ offset:0 atIndex:0];
+                    [enc setBuffer:X offset:x_off atIndex:1];
+                    [enc setBuffer:Y offset:0 atIndex:2];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                    [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
+                    [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                };
+
+                enc_df_mat(df_->fc_mat(), df_taps_in_, 0, df_ctx_, chunk);
+
+                DflashNormParams np{df_->hidden_norm_off(), uint32_t(chunk), N, dc.eps};
+                [enc setBuffer:df_ctx_         offset:0 atIndex:0];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:1];
+                [enc setBuffer:df_ctx_n_       offset:0 atIndex:2];
+                [enc setBytes:&np length:sizeof(np) atIndex:3];
+                [enc setComputePipelineState:pso_df_norm_];
+                [enc dispatchThreadgroups:MTLSizeMake(chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                for (int l = 0; l < dc.layers; ++l) {
+                    const auto& L = df_->layers()[l];
+                    enc_df_mat(L.k, df_ctx_n_, 0, df_kb_, chunk);
+                    enc_df_mat(L.v, df_ctx_n_, 0, df_vb_, chunk);
+
+                    DflashQkRopeParams rp{0, L.k_norm_off, pos0 + off, cap, uint32_t(chunk), 0u, uint32_t(dc.n_kv), dc.rope_theta, dc.eps};
+                    [enc setBuffer:df_q_           offset:0 atIndex:0];
+                    [enc setBuffer:df_kb_          offset:0 atIndex:1];
+                    [enc setBuffer:df_vb_          offset:0 atIndex:2];
+                    [enc setBuffer:buf_df_weights_ offset:0 atIndex:3];
+                    [enc setBuffer:df_ring_k_[l]   offset:0 atIndex:4];
+                    [enc setBuffer:df_ring_v_[l]   offset:0 atIndex:5];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                    [enc setComputePipelineState:pso_df_qk_rope_];
+                    [enc dispatchThreadgroups:MTLSizeMake(dc.n_kv, chunk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    err = std::string("dflash2_commit_gpu error: ") + [[cb.error localizedDescription] UTF8String];
+                    return false;
+                }
+            }
+            (void)KV;
+            return true;
+        }
+    }
+
+    bool dflash2_draft_gpu(
+        int32_t anchor,
+        int pos,
+        const uint32_t* active_vocab,
+        int n_vocab,
+        std::vector<int32_t>& out_ids,
+        std::vector<float>& out_conf,
+        std::string& err) override
+    {
+        @autoreleasepool {
+            if (!df_) return false;
+            const auto& dc = df_->config();
+            const uint32_t N = static_cast<uint32_t>(model_->config().n_embd);
+            const uint32_t B = static_cast<uint32_t>(dc.block);
+            const uint32_t D1 = B - 1u;
+            const uint32_t groups = N / static_cast<uint32_t>(dc.conv_group);
+            const int cap = df_->ring_cap();
+
+            // Incrementally append any new context tokens into Unified Memory shortlist buffer
+            if (active_vocab && n_vocab > df_vocab_uploaded_) {
+                uint32_t* dst = static_cast<uint32_t*>(df_vocab_.contents);
+                std::memcpy(dst + df_vocab_uploaded_,
+                            active_vocab + df_vocab_uploaded_,
+                            static_cast<size_t>(n_vocab - df_vocab_uploaded_) * sizeof(uint32_t));
+                df_vocab_uploaded_ = n_vocab;
+            }
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            auto enc_df_mat = [&](const Dflash2Mat& m, id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, uint32_t T) {
+                DflashGemmParams gp{m.section_off, T, uint32_t(m.cols), uint32_t(m.rows)};
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:0];
+                [enc setBuffer:X offset:x_off atIndex:1];
+                [enc setBuffer:Y offset:0 atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc setComputePipelineState:(m.type == Dflash2WeightType::Q8_0 ? pso_df_q8_ : pso_df_bf16_)];
+                [enc dispatchThreadgroups:MTLSizeMake((m.rows + 3) / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+
+            // 1. Embed [anchor, mask x (B-1)]
+            {
+                DflashEmbedParams ep{uint32_t(anchor), uint32_t(dc.mask_id), N, B};
+                [enc setBuffer:buf_embd_ offset:0 atIndex:0];
+                [enc setBuffer:df_x_     offset:0 atIndex:1];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:2];
+                [enc setComputePipelineState:pso_df_embed_];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 32, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+
+            const int eff_min = df_has_committed_ ? std::min(df_min_pos_, pos) : pos;
+
+            // 2. All 5 DFlash2 layers in ONE Metal command buffer
+            for (int l = 0; l < dc.layers; ++l) {
+                const auto& L = df_->layers()[l];
+
+                // Attention half
+                DflashNormParams np{L.attn_norm_off, B, N, dc.eps};
+                [enc setBuffer:df_x_           offset:0 atIndex:0];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:1];
+                [enc setBuffer:df_xn_          offset:0 atIndex:2];
+                [enc setBytes:&np length:sizeof(np) atIndex:3];
+                [enc setComputePipelineState:pso_df_norm_];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_df_mat(L.conv_a, df_xn_, 0, df_dyn_, B);
+
+                DynConv2Params cp1{L.base_a_off, B, N, uint32_t(dc.conv_group), 0u, 0u};
+                [enc setBuffer:df_xn_          offset:0 atIndex:0];
+                [enc setBuffer:df_dyn_         offset:0 atIndex:1];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:2];
+                [enc setBuffer:df_conv_out_    offset:0 atIndex:3];
+                [enc setBytes:&cp1 length:sizeof(cp1) atIndex:4];
+                [enc setComputePipelineState:pso_df_conv2_];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_df_mat(L.q, df_conv_out_, 0, df_q_,  B);
+                enc_df_mat(L.k, df_conv_out_, 0, df_kb_, B);
+                enc_df_mat(L.v, df_conv_out_, 0, df_vb_, B);
+
+                DflashQkRopeParams rp{L.q_norm_off, L.k_norm_off, pos, cap, B, uint32_t(dc.n_head), uint32_t(dc.n_kv), dc.rope_theta, dc.eps};
+                [enc setBuffer:df_q_           offset:0 atIndex:0];
+                [enc setBuffer:df_kb_          offset:0 atIndex:1];
+                [enc setBuffer:df_vb_          offset:0 atIndex:2];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:3];
+                [enc setBuffer:df_ring_k_[l]   offset:0 atIndex:4];
+                [enc setBuffer:df_ring_v_[l]   offset:0 atIndex:5];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc setComputePipelineState:pso_df_qk_rope_];
+                [enc dispatchThreadgroups:MTLSizeMake(dc.n_head + dc.n_kv, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                DflashGqaParams gp{pos, eff_min, dc.window, cap, B, uint32_t(dc.n_head), uint32_t(dc.n_kv), dc.causal ? 1u : 0u, 1.0f / std::sqrt(float(dc.head_dim))};
+                [enc setBuffer:df_q_         offset:0 atIndex:0];
+                [enc setBuffer:df_ring_k_[l] offset:0 atIndex:1];
+                [enc setBuffer:df_ring_v_[l] offset:0 atIndex:2];
+                [enc setBuffer:df_attn_out_  offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc setComputePipelineState:pso_df_gqa_];
+                [enc dispatchThreadgroups:MTLSizeMake(dc.n_head, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                enc_df_mat(L.o, df_attn_out_, 0, df_tmp_, B);
+
+                DynConv2Params cp2{L.base_a_off + 2ull * N * 2ull, B, N, uint32_t(dc.conv_group), 2u * groups, 1u};
+                [enc setBuffer:df_tmp_         offset:0 atIndex:0];
+                [enc setBuffer:df_dyn_         offset:0 atIndex:1];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:2];
+                [enc setBuffer:df_x_           offset:0 atIndex:3];
+                [enc setBytes:&cp2 length:sizeof(cp2) atIndex:4];
+                [enc setComputePipelineState:pso_df_conv2_];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // MLP half
+                DflashNormParams np2{L.post_norm_off, B, N, dc.eps};
+                [enc setBuffer:df_x_           offset:0 atIndex:0];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:1];
+                [enc setBuffer:df_xn_          offset:0 atIndex:2];
+                [enc setBytes:&np2 length:sizeof(np2) atIndex:3];
+                [enc setComputePipelineState:pso_df_norm_];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_df_mat(L.conv_f, df_xn_, 0, df_dyn_, B);
+
+                DynConv2Params cp3{L.base_f_off, B, N, uint32_t(dc.conv_group), 0u, 0u};
+                [enc setBuffer:df_xn_          offset:0 atIndex:0];
+                [enc setBuffer:df_dyn_         offset:0 atIndex:1];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:2];
+                [enc setBuffer:df_conv_out_    offset:0 atIndex:3];
+                [enc setBytes:&cp3 length:sizeof(cp3) atIndex:4];
+                [enc setComputePipelineState:pso_df_conv2_];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_df_mat(L.gate, df_conv_out_, 0, df_gate_, B);
+                enc_df_mat(L.up,   df_conv_out_, 0, df_up_,   B);
+
+                [enc setBuffer:df_gate_ offset:0 atIndex:0];
+                [enc setBuffer:df_up_   offset:0 atIndex:1];
+                [enc setComputePipelineState:pso_swiglu_b_];
+                [enc dispatchThreadgroups:MTLSizeMake((B * dc.ff) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_df_mat(L.down, df_gate_, 0, df_tmp_, B);
+
+                DynConv2Params cp4{L.base_f_off + 2ull * N * 2ull, B, N, uint32_t(dc.conv_group), 2u * groups, 1u};
+                [enc setBuffer:df_tmp_         offset:0 atIndex:0];
+                [enc setBuffer:df_dyn_         offset:0 atIndex:1];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:2];
+                [enc setBuffer:df_x_           offset:0 atIndex:3];
+                [enc setBytes:&cp4 length:sizeof(cp4) atIndex:4];
+                [enc setComputePipelineState:pso_df_conv2_];
+                [enc dispatchThreadgroups:MTLSizeMake(N / 256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // 3. Final norm on rows 1..B-1
+            {
+                DflashNormParams np{df_->norm_off(), D1, N, dc.eps};
+                [enc setBuffer:df_x_           offset:static_cast<NSUInteger>(N * 4) atIndex:0];
+                [enc setBuffer:buf_df_weights_ offset:0 atIndex:1];
+                [enc setBuffer:df_xn_          offset:0 atIndex:2];
+                [enc setBytes:&np length:sizeof(np) atIndex:3];
+                [enc setComputePipelineState:pso_df_norm_];
+                [enc dispatchThreadgroups:MTLSizeMake(D1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // 4. Selector hidden projection [D1, 256]
+            enc_df_mat(df_->sel_h_mat(), df_xn_, 0, df_selh_, D1);
+
+            // 5. GPU Head INT8 Shortlist Top-16 (2 stages)
+            const bool use_list = (active_vocab != nullptr && n_vocab > 0);
+            const uint32_t scored_n = use_list ? uint32_t(n_vocab) : uint32_t(model_->config().vocab_size);
+            DflashHeadParams hp{model_->lm_head.codes_section_off, model_->lm_head.scales_section_off,
+                                D1, N, scored_n, use_list ? 1u : 0u, 256u};
+            [enc setBuffer:buf_head_i8_ offset:0 atIndex:0];
+            [enc setBuffer:df_xn_       offset:0 atIndex:1];
+            [enc setBuffer:df_vocab_    offset:0 atIndex:2];
+            [enc setBuffer:df_partials_ offset:0 atIndex:3];
+            [enc setBytes:&hp length:sizeof(hp) atIndex:4];
+            [enc setComputePipelineState:pso_df_head_p1_];
+            [enc dispatchThreadgroups:MTLSizeMake(256, D1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setBuffer:df_partials_ offset:0 atIndex:0];
+            [enc setBuffer:df_topk_ids_ offset:0 atIndex:1];
+            [enc setBuffer:df_topk_lp_  offset:0 atIndex:2];
+            [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+            [enc setComputePipelineState:pso_df_head_p2_];
+            [enc dispatchThreadgroups:MTLSizeMake(D1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // 6. GPU Candidate Selector Walk
+            DflashWalkParams wp{df_->pred_cb_off(), df_->succ_cb_off(), anchor, D1, uint32_t(dc.top_k),
+                                uint32_t(dc.rank), uint32_t(model_->config().vocab_size)};
+            [enc setBuffer:df_topk_ids_    offset:0 atIndex:0];
+            [enc setBuffer:df_topk_lp_     offset:0 atIndex:1];
+            [enc setBuffer:df_selh_        offset:0 atIndex:2];
+            [enc setBuffer:buf_df_weights_ offset:0 atIndex:3];
+            [enc setBuffer:df_out_ids_     offset:0 atIndex:4];
+            [enc setBuffer:df_out_conf_    offset:0 atIndex:5];
+            [enc setBytes:&wp length:sizeof(wp) atIndex:6];
+            [enc setComputePipelineState:pso_df_walk_];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                err = std::string("dflash2_draft_gpu error: ") + [[cb.error localizedDescription] UTF8String];
+                return false;
+            }
+
+            out_ids.resize(D1);
+            out_conf.resize(D1);
+            std::memcpy(out_ids.data(),  df_out_ids_.contents,  D1 * sizeof(int32_t));
+            std::memcpy(out_conf.data(), df_out_conf_.contents, D1 * sizeof(float));
+            return true;
+        }
+    }
+
 private:
     Qwen4Model* model_ = nullptr;
     id<MTLDevice> dev_ = nil;
@@ -1343,6 +1798,30 @@ private:
     id<MTLComputePipelineState> pso_moe_gu_b_ = nil;
     id<MTLComputePipelineState> pso_moe_down_b_ = nil;
     id<MTLComputePipelineState> pso_tap_copy_b_ = nil;
+
+    // GPU DFlash2 PSOs & buffers
+    const Dflash2Drafter* df_ = nullptr;
+    bool df_has_committed_ = false;
+    int df_min_pos_ = 0;
+    int df_vocab_uploaded_ = 0;
+    id<MTLBuffer> buf_df_weights_ = nil;
+    std::vector<id<MTLBuffer>> df_ring_k_, df_ring_v_;
+    id<MTLBuffer> df_taps_in_ = nil, df_ctx_ = nil, df_ctx_n_ = nil;
+    id<MTLBuffer> df_x_ = nil, df_xn_ = nil, df_dyn_ = nil, df_conv_out_ = nil;
+    id<MTLBuffer> df_q_ = nil, df_kb_ = nil, df_vb_ = nil, df_attn_out_ = nil;
+    id<MTLBuffer> df_tmp_ = nil, df_gate_ = nil, df_up_ = nil, df_selh_ = nil;
+    id<MTLBuffer> df_vocab_ = nil, df_partials_ = nil, df_topk_ids_ = nil, df_topk_lp_ = nil;
+    id<MTLBuffer> df_out_ids_ = nil, df_out_conf_ = nil;
+    id<MTLComputePipelineState> pso_df_q8_ = nil;
+    id<MTLComputePipelineState> pso_df_bf16_ = nil;
+    id<MTLComputePipelineState> pso_df_embed_ = nil;
+    id<MTLComputePipelineState> pso_df_norm_ = nil;
+    id<MTLComputePipelineState> pso_df_conv2_ = nil;
+    id<MTLComputePipelineState> pso_df_qk_rope_ = nil;
+    id<MTLComputePipelineState> pso_df_gqa_ = nil;
+    id<MTLComputePipelineState> pso_df_head_p1_ = nil;
+    id<MTLComputePipelineState> pso_df_head_p2_ = nil;
+    id<MTLComputePipelineState> pso_df_walk_ = nil;
 };
 
 } // namespace

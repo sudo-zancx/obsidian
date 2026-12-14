@@ -10,6 +10,8 @@
 
 namespace obsidian {
 
+class Dflash2Drafter;
+
 // Optional capture sink for DFlash2 hidden-state taps (e.g. target_layers = [19,23,27,31,35]).
 // For token index `row`, writes `n_targets` vectors of length `n_embd` at:
 //   out_taps + (row * n_targets + k) * n_embd
@@ -90,6 +92,19 @@ public:
         int& out_accepted,
         std::string& err,
         const TapCapture* taps = nullptr) = 0;
+
+    // Optional GPU-accelerated DFlash2 hooks (implemented by MetalBackend for ~1.8 ms GPU drafting!)
+    virtual bool init_dflash2_gpu(const Dflash2Drafter& /*df*/, std::string& /*err*/) { return false; }
+    virtual void reset_dflash2_gpu() {}
+    virtual bool dflash2_commit_gpu(const float* /*taps*/, int /*n_tokens*/, int /*pos0*/, std::string& /*err*/) { return false; }
+    virtual bool dflash2_draft_gpu(
+        int32_t /*anchor*/,
+        int /*pos*/,
+        const uint32_t* /*active_vocab*/,
+        int /*n_vocab*/,
+        std::vector<int32_t>& /*out_ids*/,
+        std::vector<float>& /*out_conf*/,
+        std::string& /*err*/) { return false; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);

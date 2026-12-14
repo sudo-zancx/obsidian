@@ -83,6 +83,7 @@ private:
     BpeTokenizer tokenizer_;
     Dflash2Drafter dflash2_;
     bool use_dflash2_ = false;
+    bool dflash2_gpu_ = false;
     std::unique_ptr<ComputeBackend> backend_;
     std::unique_ptr<SessionHandle> session_;
     std::vector<int32_t> cached_tokens_;

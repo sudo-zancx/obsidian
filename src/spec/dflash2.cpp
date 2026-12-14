@@ -177,6 +177,7 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
         const std::string ty = (t->get("type") && t->get("type")->is_string()) ? t->get("type")->as_str() : "BF16";
         if (off + bytes > section_bytes_) { err = "dflash2: out of bounds tensor " + name; return false; }
         out.data = section_base_ + off;
+        out.section_off = off;
         out.rows = rows;
         out.cols = cols;
         if (ty == "Q8_0") {
@@ -190,7 +191,7 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
         return true;
     };
 
-    auto load_f32_from_bf16 = [&](const std::string& name, int elems, std::vector<float>& out) -> bool {
+    auto load_f32_from_bf16 = [&](const std::string& name, int elems, std::vector<float>& out, uint64_t& out_off) -> bool {
         const auto* t = tens->get(name);
         if (!t || !t->is_object()) { err = "dflash2: missing tensor " + name; return false; }
         const uint64_t off = static_cast<uint64_t>(t->get("offset")->as_i64(0));
@@ -199,6 +200,7 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
             err = "dflash2: invalid BF16 vector " + name;
             return false;
         }
+        out_off = off;
         const auto* src = reinterpret_cast<const uint16_t*>(section_base_ + off);
         out.resize(static_cast<size_t>(elems));
         for (int i = 0; i < elems; ++i) out[static_cast<size_t>(i)] = bf16_to_f32(src[i]);
@@ -212,8 +214,8 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
     const int groups = N / cfg_.conv_group;
 
     if (!load_mat("fc.weight", N, N * NT, fc_)) return false;
-    if (!load_f32_from_bf16("hidden_norm.weight", N, hidden_norm_)) return false;
-    if (!load_f32_from_bf16("norm.weight", N, norm_)) return false;
+    if (!load_f32_from_bf16("hidden_norm.weight", N, hidden_norm_, hidden_norm_off_)) return false;
+    if (!load_f32_from_bf16("norm.weight", N, norm_, norm_off_)) return false;
     if (!load_mat("candidate_selector.hidden_projection.weight", cfg_.rank, N, sel_h_)) return false;
 
     {
@@ -227,6 +229,8 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
             err = "dflash2: selector codebook out of range";
             return false;
         }
+        pred_cb_off_ = po;
+        succ_cb_off_ = so;
         pred_cb_ = reinterpret_cast<const uint16_t*>(section_base_ + po);
         succ_cb_ = reinterpret_cast<const uint16_t*>(section_base_ + so);
     }
@@ -244,12 +248,12 @@ bool Dflash2Drafter::load(const Qwen4Model& model, int n_threads, std::string& e
         if (!load_mat(p + "mlp.down_proj.weight", N, cfg_.ff, D.down)) return false;
         if (!load_mat(p + "attention_conv.kernel_projection.weight", 4 * groups, N, D.conv_a)) return false;
         if (!load_mat(p + "mlp_conv.kernel_projection.weight", 4 * groups, N, D.conv_f)) return false;
-        if (!load_f32_from_bf16(p + "input_layernorm.weight", N, D.attn_norm)) return false;
-        if (!load_f32_from_bf16(p + "post_attention_layernorm.weight", N, D.post_norm)) return false;
-        if (!load_f32_from_bf16(p + "self_attn.q_norm.weight", cfg_.head_dim, D.q_norm)) return false;
-        if (!load_f32_from_bf16(p + "self_attn.k_norm.weight", cfg_.head_dim, D.k_norm)) return false;
-        if (!load_f32_from_bf16(p + "attention_conv.base_kernel", 4 * N, D.base_a)) return false;
-        if (!load_f32_from_bf16(p + "mlp_conv.base_kernel", 4 * N, D.base_f)) return false;
+        if (!load_f32_from_bf16(p + "input_layernorm.weight", N, D.attn_norm, D.attn_norm_off)) return false;
+        if (!load_f32_from_bf16(p + "post_attention_layernorm.weight", N, D.post_norm, D.post_norm_off)) return false;
+        if (!load_f32_from_bf16(p + "self_attn.q_norm.weight", cfg_.head_dim, D.q_norm, D.q_norm_off)) return false;
+        if (!load_f32_from_bf16(p + "self_attn.k_norm.weight", cfg_.head_dim, D.k_norm, D.k_norm_off)) return false;
+        if (!load_f32_from_bf16(p + "attention_conv.base_kernel", 4 * N, D.base_a, D.base_a_off)) return false;
+        if (!load_f32_from_bf16(p + "mlp_conv.base_kernel", 4 * N, D.base_f, D.base_f_off)) return false;
     }
 
     // Optional compact draft vocabulary shortlist

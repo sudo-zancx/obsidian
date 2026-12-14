@@ -33,6 +33,7 @@ enum class Dflash2WeightType : uint8_t {
 
 struct Dflash2Mat {
     const uint8_t* data = nullptr;
+    uint64_t section_off = 0;
     int rows = 0;
     int cols = 0;
     Dflash2WeightType type = Dflash2WeightType::BF16;
@@ -42,6 +43,8 @@ struct Dflash2Layer {
     Dflash2Mat q, k, v, o;
     Dflash2Mat gate, up, down;
     Dflash2Mat conv_a, conv_f;
+    uint64_t attn_norm_off = 0, post_norm_off = 0, q_norm_off = 0, k_norm_off = 0;
+    uint64_t base_a_off = 0, base_f_off = 0;
     std::vector<float> attn_norm, post_norm, q_norm, k_norm;
     std::vector<float> base_a, base_f;
 };
@@ -74,10 +77,19 @@ public:
         std::vector<int32_t>& out_ids,
         std::vector<float>& out_conf);
 
-    // Accessors for Metal backend GPU upload
+    // Accessors for Metal backend zero-copy GPU execution
     const uint8_t* section_base() const { return section_base_; }
     uint64_t section_bytes() const { return section_bytes_; }
     const std::vector<uint32_t>& draft_vocab() const { return draft_vocab_; }
+    const std::vector<uint32_t>& active_vocab() const { return active_vocab_; }
+    const Dflash2Mat& fc_mat() const { return fc_; }
+    const Dflash2Mat& sel_h_mat() const { return sel_h_; }
+    uint64_t hidden_norm_off() const { return hidden_norm_off_; }
+    uint64_t norm_off() const { return norm_off_; }
+    uint64_t pred_cb_off() const { return pred_cb_off_; }
+    uint64_t succ_cb_off() const { return succ_cb_off_; }
+    const std::vector<Dflash2Layer>& layers() const { return layers_; }
+    int ring_cap() const { return cap_; }
 
 private:
     void matvec(const Dflash2Mat& w, const float* x, float* y) const;
@@ -96,6 +108,10 @@ private:
 
     Dflash2Mat fc_;
     Dflash2Mat sel_h_;
+    uint64_t hidden_norm_off_ = 0;
+    uint64_t norm_off_ = 0;
+    uint64_t pred_cb_off_ = 0;
+    uint64_t succ_cb_off_ = 0;
     std::vector<float> hidden_norm_;
     std::vector<float> norm_;
     const uint16_t* pred_cb_ = nullptr; // [vocab, rank] BF16
