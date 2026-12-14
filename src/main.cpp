@@ -1,0 +1,190 @@
+#include "obsidian/config.hpp"
+#include "obsidian/engine.hpp"
+#include "obsidian/server.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace obsidian;
+
+static void print_usage() {
+    std::printf(
+        "Obsidian - Apple Silicon Metal Inference Engine (.basalt v2 native)\n"
+        "Usage:\n"
+        "  obsidian inspect <model.basalt>\n"
+        "  obsidian run     <model.basalt> --prompt \"...\" [options]\n"
+        "  obsidian serve   [<model.basalt>] [--config configs/m5max_36gb.json] [options]\n"
+        "\nOptions:\n"
+        "  --config <file.json>     Load Basalt-style JSON run configuration\n"
+        "  --profile 36g|48g|64g|auto  Apple Silicon memory profile (default: auto)\n"
+        "  --kv nvfp4|int8|fp16     KV cache quantization (default: nvfp4)\n"
+        "  --ctx <N>                Max context length (default: 524288)\n"
+        "  --dflash2 / --no-dflash2 Enable/disable DFlash2 block-8 speculative drafter (default: on)\n"
+        "  --host <addr>            Server bind host (default: 127.0.0.1)\n"
+        "  --port <N>               Server port (default: 8089)\n"
+        "  --model-name <name>      Served model ID (default: qwen4-35b-a3b)\n"
+        "  --max-tokens <N>         Max generation tokens for `run` (default: 128)\n"
+        "  --temp <F>               Sampling temperature (default: 0.7, 0 = greedy)\n"
+        "  --greedy                 Deterministic argmax decoding\n"
+        "  --no-think               Disable <think> reasoning block\n"
+        "  --cpu                    Force CPU reference backend\n"
+        "  --threads <N>            CPU worker threads (default: auto)\n"
+    );
+}
+
+static MemProfile parse_profile(const std::string& s) {
+    if (s == "36g" || s == "36gb") return MemProfile::M5_36GB;
+    if (s == "48g" || s == "48gb") return MemProfile::M5_48GB;
+    if (s == "64g" || s == "64gb") return MemProfile::M5_64GB;
+    if (s == "128g" || s == "128gb") return MemProfile::M5_128GB;
+    return MemProfile::AUTO;
+}
+
+static KvFormat parse_kv(const std::string& s) {
+    if (s == "fp16") return KvFormat::FP16;
+    if (s == "int8" || s == "i8") return KvFormat::INT8;
+    return KvFormat::NVFP4;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    const std::string cmd = argv[1];
+    if (cmd == "-h" || cmd == "--help") {
+        print_usage();
+        return 0;
+    }
+
+    if (cmd == "inspect") {
+        if (argc < 3) { print_usage(); return 1; }
+        BasaltFile bf;
+        std::string err;
+        if (!bf.open(argv[2], err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("Basalt v2 pack: %s (%.2f GiB, %zu sections)\n",
+                    argv[2], static_cast<double>(bf.file_size()) / double(1ull << 30), bf.sections().size());
+        for (const auto& s : bf.sections()) {
+            std::printf("  %-24s off=0x%010llx  size=%10.2f MiB\n",
+                        s.name.c_str(), static_cast<unsigned long long>(s.offset),
+                        static_cast<double>(s.size) / double(1ull << 20));
+        }
+        ModelConfig cfg;
+        auto p36 = plan_memory_for_apple_silicon(cfg, MemProfile::M5_36GB, 524288, KvFormat::NVFP4);
+        auto p48 = plan_memory_for_apple_silicon(cfg, MemProfile::M5_48GB, 1048576, KvFormat::NVFP4);
+        std::printf("\nApple Silicon M5 Max Fit Plans:\n");
+        std::printf("  36 GB M5 Max (512K NVFP4 KV): %s\n", p36.summary().c_str());
+        std::printf("  48 GB M5 Max (1M   NVFP4 KV): %s\n", p48.summary().c_str());
+        return 0;
+    }
+
+    RunConfig rc;
+    std::string prompt_str = "Hello! Explain in one sentence why Apple Silicon Unified Memory is great for Mixture-of-Experts models.";
+    SamplingParams sp;
+    sp.max_tokens = 128;
+    bool enable_thinking = true;
+
+    // First pass: check for --config so explicit CLI flags can override config file values
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--config") {
+            std::string cerr;
+            if (!load_run_config_json(argv[i + 1], rc, cerr)) {
+                std::fprintf(stderr, "ERROR: %s\n", cerr.c_str());
+                return 1;
+            }
+            enable_thinking = rc.server.enable_thinking;
+        }
+    }
+
+    int arg_start = 2;
+    if (argc >= 3 && argv[2][0] != '-') {
+        rc.model_path = argv[2];
+        arg_start = 3;
+    }
+
+    for (int i = arg_start; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--config" && i + 1 < argc) { ++i; }
+        else if (a == "--prompt" && i + 1 < argc) { prompt_str = argv[++i]; }
+        else if (a == "--profile" && i + 1 < argc) { rc.profile = parse_profile(argv[++i]); }
+        else if (a == "--kv" && i + 1 < argc) { rc.kv_format = parse_kv(argv[++i]); }
+        else if (a == "--ctx" && i + 1 < argc) { rc.max_ctx = std::atoi(argv[++i]); }
+        else if (a == "--max-tokens" && i + 1 < argc) { sp.max_tokens = std::atoi(argv[++i]); }
+        else if (a == "--temp" && i + 1 < argc) { sp.temperature = std::strtof(argv[++i], nullptr); if (sp.temperature <= 0.0f) sp.greedy = true; }
+        else if (a == "--greedy") { sp.greedy = true; sp.temperature = 0.0f; }
+        else if (a == "--no-think") { enable_thinking = false; rc.server.enable_thinking = false; }
+        else if (a == "--dflash2") { rc.use_dflash2 = true; }
+        else if (a == "--no-dflash2") { rc.use_dflash2 = false; }
+        else if (a == "--cpu") { rc.force_cpu = true; }
+        else if (a == "--threads" && i + 1 < argc) { rc.cpu_threads = std::atoi(argv[++i]); }
+        else if (a == "--host" && i + 1 < argc) { rc.server.host = argv[++i]; }
+        else if (a == "--port" && i + 1 < argc) { rc.server.port = std::atoi(argv[++i]); }
+        else if (a == "--model-name" && i + 1 < argc) { rc.server.served_model = argv[++i]; }
+    }
+
+    if (rc.model_path.empty()) {
+        std::fprintf(stderr, "ERROR: missing model path (pass <model.basalt> or --config <file.json>)\n");
+        print_usage();
+        return 1;
+    }
+
+    ObsidianEngine engine;
+    std::string err;
+    std::printf("[obsidian] Loading %s ...\n", rc.model_path.c_str());
+    std::fflush(stdout);
+    if (!engine.init(rc.model_path, rc.profile, rc.max_ctx, rc.kv_format, rc.force_cpu, rc.cpu_threads, err, rc.use_dflash2)) {
+        std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("[obsidian] Ready | backend=%s | dflash2=%s | %s\n",
+                engine.backend().name().c_str(),
+                engine.dflash2_active() ? "on" : "off",
+                engine.plan().summary().c_str());
+    std::fflush(stdout);
+
+    if (cmd == "run") {
+        const std::string formatted = engine.tokenizer().format_chat(
+            "You are a concise, helpful assistant.", {{"user", prompt_str}}, true, enable_thinking);
+        const auto ids = engine.tokenizer().encode(formatted, true);
+        std::printf("[obsidian] Prompt tokens: %zu\n\n", ids.size());
+        std::fflush(stdout);
+
+        GenerateResult res;
+        if (!engine.generate(ids, sp, [](int32_t, const std::string& piece) -> bool {
+                std::fwrite(piece.data(), 1, piece.size(), stdout);
+                std::fflush(stdout);
+                return true;
+            }, res, err)) {
+            std::fprintf(stderr, "\nERROR: %s\n", err.c_str());
+            return 1;
+        }
+        const double pps = res.prefill_ms > 0 ? (res.prompt_tokens * 1000.0 / res.prefill_ms) : 0.0;
+        const double tps = res.decode_ms > 0 ? (res.generated_tokens * 1000.0 / res.decode_ms) : 0.0;
+        std::printf("\n\n[obsidian] Done | pp=%d (%.1f tok/s, %.1f ms) | tg=%d (%.2f tok/s, %.1f ms)",
+                    res.prompt_tokens, pps, res.prefill_ms, res.generated_tokens, tps, res.decode_ms);
+        if (res.spec_rounds > 0) {
+            std::printf(" | dflash2=%.2f tok/round (%d rounds, draft=%.1f ms)",
+                        res.spec_avg_accepted, res.spec_rounds, res.draft_ms);
+        }
+        std::printf(" | stop=%s\n", res.stop_reason.c_str());
+        return 0;
+    }
+
+    if (cmd == "serve") {
+        if (!run_http_server(engine, rc.server, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        return 0;
+    }
+
+    print_usage();
+    return 1;
+}

@@ -1,0 +1,14 @@
+{
+  "model": "./models/Qwen4-35B-A3B-NVFP4.basalt",
+  "profile": "36g",
+  "kv": "nvfp4",
+  "max_context": 524288,
+  "dflash2": true,
+  "dflash2_block": 8,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8089,
+    "served_model": "qwen4-35b-a3b",
+    "enable_thinking": true
+  }
+}

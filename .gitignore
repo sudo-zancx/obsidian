@@ -1,0 +1,14 @@
+build/
+bin/
+*.o
+*.obj
+*.a
+*.exe
+*.air
+*.metallib
+*.basalt
+*.gguf
+.DS_Store
+.vscode/
+.idea/
+CMakeUserPresets.json

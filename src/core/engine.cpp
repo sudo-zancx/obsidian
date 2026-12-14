@@ -1,0 +1,346 @@
+#include "obsidian/engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <numeric>
+
+namespace obsidian {
+
+bool ObsidianEngine::init(
+    const std::string& basalt_path,
+    MemProfile profile,
+    int max_ctx,
+    KvFormat kv_fmt,
+    bool force_cpu,
+    int cpu_threads,
+    std::string& err,
+    bool enable_dflash2)
+{
+    ModelConfig tmp_cfg;
+    plan_ = plan_memory_for_apple_silicon(tmp_cfg, profile, max_ctx, kv_fmt);
+    if (!model_.load(basalt_path, plan_, err)) return false;
+
+    plan_ = plan_memory_for_apple_silicon(model_.config(), profile, max_ctx, kv_fmt);
+    if (!tokenizer_.load_from_basalt(model_.file(), err)) return false;
+
+#ifdef OBSIDIAN_HAS_METAL
+    if (!force_cpu) {
+        backend_ = create_metal_backend();
+    } else {
+        backend_ = create_cpu_backend(cpu_threads);
+    }
+#else
+    (void)force_cpu;
+    backend_ = create_cpu_backend(cpu_threads);
+#endif
+
+    if (!backend_->init(model_, err)) return false;
+    session_ = backend_->create_session(plan_.max_ctx, plan_.kv_format, err);
+    if (!session_) return false;
+
+    use_dflash2_ = false;
+    if (enable_dflash2) {
+        std::string derr;
+        if (dflash2_.load(model_, cpu_threads, derr)) {
+            use_dflash2_ = true;
+        } else {
+            std::fprintf(stderr, "[obsidian] dflash2 disabled: %s\n", derr.c_str());
+        }
+    }
+
+    logits_.resize(static_cast<size_t>(model_.config().vocab_size));
+    cached_tokens_.clear();
+    return true;
+}
+
+void ObsidianEngine::clear_session() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (session_) session_->reset();
+    if (dflash2_.loaded()) dflash2_.reset();
+    cached_tokens_.clear();
+}
+
+int32_t ObsidianEngine::sample_token(const float* logits, int vocab_size, const SamplingParams& sp, std::mt19937_64& rng) const {
+    if (sp.greedy || sp.temperature <= 0.0f) {
+        int32_t best = 0;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < vocab_size; ++i) {
+            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+        }
+        return best;
+    }
+
+    const int k = std::clamp(sp.top_k > 0 ? sp.top_k : 40, 1, vocab_size);
+    struct Cand { float v; int32_t id; };
+    std::vector<Cand> top(static_cast<size_t>(k), {-std::numeric_limits<float>::infinity(), 0});
+    float min_top = -std::numeric_limits<float>::infinity();
+    int min_idx = 0;
+
+    for (int i = 0; i < vocab_size; ++i) {
+        if (logits[i] > min_top) {
+            top[min_idx] = {logits[i], i};
+            min_top = top[0].v;
+            min_idx = 0;
+            for (int j = 1; j < k; ++j) {
+                if (top[j].v < min_top) { min_top = top[j].v; min_idx = j; }
+            }
+        }
+    }
+    std::sort(top.begin(), top.end(), [](const Cand& a, const Cand& b) { return a.v > b.v; });
+
+    const float inv_t = 1.0f / sp.temperature;
+    const float max_l = top[0].v;
+    std::vector<float> probs(static_cast<size_t>(k));
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+        probs[i] = std::exp((top[i].v - max_l) * inv_t);
+        sum += probs[i];
+    }
+    for (float& p : probs) p /= sum;
+
+    const float min_thresh = probs[0] * sp.min_p;
+    float cum = 0.0f;
+    int keep = 0;
+    for (int i = 0; i < k; ++i) {
+        if (i > 0 && probs[i] < min_thresh) break;
+        cum += probs[i];
+        keep = i + 1;
+        if (cum >= sp.top_p) break;
+    }
+    if (keep <= 0) keep = 1;
+
+    std::uniform_real_distribution<float> dist(0.0f, cum);
+    float r = dist(rng);
+    float acc = 0.0f;
+    for (int i = 0; i < keep; ++i) {
+        acc += probs[i];
+        if (r <= acc) return top[i].id;
+    }
+    return top[keep - 1].id;
+}
+
+bool ObsidianEngine::eval_prompt_logits(
+    const std::vector<int32_t>& prompt_tokens,
+    std::vector<float>& out_logits,
+    StepStats* stats,
+    std::string& err)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    if (prompt_tokens.empty()) { err = "empty prompt"; return false; }
+    session_->reset();
+    if (dflash2_.loaded()) dflash2_.reset();
+    cached_tokens_.clear();
+    out_logits.resize(static_cast<size_t>(model_.config().vocab_size));
+    if (!backend_->forward_prompt(*session_, prompt_tokens.data(), static_cast<int>(prompt_tokens.size()), 0, out_logits.data(), stats, err)) {
+        return false;
+    }
+    cached_tokens_ = prompt_tokens;
+    return true;
+}
+
+bool ObsidianEngine::generate(
+    const std::vector<int32_t>& prompt_tokens,
+    const SamplingParams& sp,
+    const std::function<bool(int32_t, const std::string&)>& on_token,
+    GenerateResult& out,
+    std::string& err)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    out = GenerateResult{};
+    if (prompt_tokens.empty()) { err = "empty prompt"; return false; }
+    out.prompt_tokens = static_cast<int>(prompt_tokens.size());
+
+    size_t common = 0;
+    while (common < cached_tokens_.size() && common + 1 < prompt_tokens.size()
+           && cached_tokens_[common] == prompt_tokens[common]) {
+        ++common;
+    }
+    if (common != cached_tokens_.size()) {
+        session_->reset();
+        if (dflash2_.loaded()) dflash2_.reset();
+        cached_tokens_.clear();
+        common = 0;
+    }
+    out.cached_tokens = static_cast<int>(common);
+
+    const bool spec_on = use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 1;
+    const int n_new = static_cast<int>(prompt_tokens.size() - common);
+
+    std::vector<float> tap_buf;
+    TapCapture prompt_taps{};
+    int tap_rows = 0;
+    if (spec_on) {
+        dflash2_.note_context_tokens(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()));
+        tap_rows = std::min(n_new, dflash2_.config().window);
+        tap_buf.resize(static_cast<size_t>(tap_rows) * static_cast<size_t>(dflash2_.tap_dim()));
+        prompt_taps.target_layers = dflash2_.config().target_layers.data();
+        prompt_taps.n_targets = dflash2_.tap_count();
+        prompt_taps.out_taps = tap_buf.data();
+        prompt_taps.max_rows = tap_rows;
+    }
+
+    const auto t_pp0 = std::chrono::steady_clock::now();
+    if (!backend_->forward_prompt(
+            *session_,
+            prompt_tokens.data() + common,
+            n_new,
+            static_cast<int>(common),
+            logits_.data(),
+            nullptr,
+            err,
+            spec_on ? &prompt_taps : nullptr)) {
+        return false;
+    }
+    out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
+    cached_tokens_ = prompt_tokens;
+
+    if (spec_on && tap_rows > 0) {
+        const auto td0 = std::chrono::steady_clock::now();
+        dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
+        out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    }
+
+    std::mt19937_64 rng(sp.seed);
+    const auto t_tg0 = std::chrono::steady_clock::now();
+
+    bool in_think = false;
+    bool finished = false;
+
+    auto emit_token = [&](int32_t tok) -> bool {
+        if (tokenizer_.is_stop_token(tok)) {
+            out.stop_reason = "end_turn";
+            finished = true;
+            return false;
+        }
+        const std::string piece = tokenizer_.decode_token(tok);
+        out.tokens.push_back(tok);
+        out.generated_tokens++;
+        if (piece == "<think>") { in_think = true; }
+        else if (piece == "</think>") { in_think = false; }
+        else if (in_think) out.thinking += piece;
+        else out.text += piece;
+
+        if (on_token && !on_token(tok, piece)) {
+            out.stop_reason = "cancelled";
+            finished = true;
+            return false;
+        }
+        if (out.generated_tokens >= sp.max_tokens) {
+            out.stop_reason = "max_tokens";
+            finished = true;
+            return false;
+        }
+        return true;
+    };
+
+    // Sample first generated token from prompt's last logits
+    int32_t anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+    if (!emit_token(anchor)) {
+        out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
+        return true;
+    }
+
+    if (!spec_on) {
+        // Standard autoregressive decode path
+        while (!finished) {
+            const int next_pos = static_cast<int>(cached_tokens_.size());
+            if (next_pos >= plan_.max_ctx) {
+                out.stop_reason = "max_tokens";
+                break;
+            }
+            if (!backend_->forward_token(*session_, anchor, next_pos, logits_.data(), nullptr, err)) {
+                return false;
+            }
+            cached_tokens_.push_back(anchor);
+            anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+            if (!emit_token(anchor)) break;
+        }
+    } else {
+        // Lossless DFlash2 parallel block-8 speculative decode path
+        const int B = dflash2_.config().block;
+        std::vector<int32_t> draft_ids;
+        std::vector<float> draft_conf;
+        std::vector<int32_t> cand(static_cast<size_t>(B));
+        std::vector<float> verify_taps_buf(static_cast<size_t>(B) * static_cast<size_t>(dflash2_.tap_dim()));
+
+        while (!finished) {
+            const int pos0 = static_cast<int>(cached_tokens_.size());
+            if (pos0 >= plan_.max_ctx) {
+                out.stop_reason = "max_tokens";
+                break;
+            }
+            const int rem_ctx = plan_.max_ctx - pos0;
+            const int rem_tok = sp.max_tokens - out.generated_tokens;
+            const int W = std::min({B, rem_ctx, rem_tok + 1});
+            if (W <= 1) {
+                if (!backend_->forward_token(*session_, anchor, pos0, logits_.data(), nullptr, err)) return false;
+                cached_tokens_.push_back(anchor);
+                anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+                emit_token(anchor);
+                break;
+            }
+
+            const auto td0 = std::chrono::steady_clock::now();
+            dflash2_.draft(anchor, pos0, draft_ids, draft_conf);
+            out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+            cand[0] = anchor;
+            for (int i = 1; i < W; ++i) cand[static_cast<size_t>(i)] = draft_ids[static_cast<size_t>(i - 1)];
+
+            TapCapture vtaps{};
+            vtaps.target_layers = dflash2_.config().target_layers.data();
+            vtaps.n_targets = dflash2_.tap_count();
+            vtaps.out_taps = verify_taps_buf.data();
+            vtaps.max_rows = W;
+
+            int32_t next_anchor = anchor;
+            int accepted = 0;
+
+            if (!backend_->forward_verify(
+                    *session_,
+                    cand.data(),
+                    W,
+                    pos0,
+                    [&](int t, const float* logits_t) -> bool {
+                        const int32_t target_tok = sample_token(logits_t, model_.config().vocab_size, sp, rng);
+                        next_anchor = target_tok;
+                        if (!emit_token(target_tok)) {
+                            return false;
+                        }
+                        if (t + 1 < W && target_tok == cand[static_cast<size_t>(t + 1)]) {
+                            return true; // draft matched target: continue verifying
+                        }
+                        return false; // mismatch or end of block: stop
+                    },
+                    accepted,
+                    err,
+                    &vtaps)) {
+                return false;
+            }
+
+            out.spec_rounds++;
+            out.spec_accepted += accepted;
+            for (int i = 0; i < accepted; ++i) {
+                cached_tokens_.push_back(cand[static_cast<size_t>(i)]);
+            }
+
+            if (!finished && accepted > 0) {
+                const auto tc0 = std::chrono::steady_clock::now();
+                dflash2_.commit(verify_taps_buf.data(), accepted, pos0);
+                out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            }
+            anchor = next_anchor;
+        }
+        if (out.spec_rounds > 0) {
+            out.spec_avg_accepted = static_cast<double>(out.spec_accepted) / static_cast<double>(out.spec_rounds);
+        }
+    }
+
+    out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
+    return true;
+}
+
+} // namespace obsidian

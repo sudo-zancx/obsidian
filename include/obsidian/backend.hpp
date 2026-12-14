@@ -1,0 +1,100 @@
+#pragma once
+
+#include "obsidian/model.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace obsidian {
+
+// Optional capture sink for DFlash2 hidden-state taps (e.g. target_layers = [19,23,27,31,35]).
+// For token index `row`, writes `n_targets` vectors of length `n_embd` at:
+//   out_taps + (row * n_targets + k) * n_embd
+struct TapCapture {
+    const int* target_layers = nullptr;
+    int n_targets = 0;
+    float* out_taps = nullptr;
+    int max_rows = 0;
+};
+
+// Per-session mutable KV & recurrence state owned by a ComputeBackend
+struct SessionHandle {
+    virtual ~SessionHandle() = default;
+    virtual void reset() = 0;
+    virtual int  current_pos() const = 0;
+    virtual int  kv_capacity() const = 0;
+    virtual uint64_t kv_bytes_used() const = 0;
+};
+
+struct StepStats {
+    double total_ms   = 0.0;
+    double embed_ms   = 0.0;
+    double ple_ms     = 0.0;
+    double hc_ms      = 0.0;
+    double gdn_ms     = 0.0;
+    double qsa_ms     = 0.0;
+    double moe_ms     = 0.0;
+    double head_ms    = 0.0;
+};
+
+// Unified interface implemented by BOTH CpuBackend (verified reference)
+// and MetalBackend (Apple Silicon M5 Max Metal 3.2/4.0).
+class ComputeBackend {
+public:
+    virtual ~ComputeBackend() = default;
+
+    virtual std::string name() const = 0;
+    virtual bool init(Qwen4Model& model, std::string& err) = 0;
+
+    virtual std::unique_ptr<SessionHandle> create_session(int max_ctx, KvFormat kv_fmt, std::string& err) = 0;
+
+    // Single-token decode step: advances session at pos, writes vocab_size logits to out_logits (if non-null).
+    // If `taps` is non-null, writes 1 row of target-layer hidden taps to `taps->out_taps`.
+    virtual bool forward_token(
+        SessionHandle& session,
+        int32_t token_id,
+        int pos,
+        float* out_logits,
+        StepStats* stats,
+        std::string& err,
+        const TapCapture* taps = nullptr) = 0;
+
+    // Batched prompt prefill: processes tokens[0..n-1] starting at pos0; writes final token's logits if non-null.
+    // If `taps` is non-null, writes the LAST `min(n_tokens, taps->max_rows)` tokens' taps to `taps->out_taps`.
+    virtual bool forward_prompt(
+        SessionHandle& session,
+        const int32_t* tokens,
+        int n_tokens,
+        int pos0,
+        float* out_last_logits,
+        StepStats* stats,
+        std::string& err,
+        const TapCapture* taps = nullptr) = 0;
+
+    // Speculative verification pass for `n_tokens` candidate tokens `[anchor, draft_0, ..., draft_{W-2}]`
+    // starting at `pos0`.
+    // For each position `t = 0..n_tokens-1`, invokes `accept_cb(t, logits_t)`:
+    //   - `accept_cb` inspects `logits_t`, records the verified emitted token, and returns `true` if
+    //     `t + 1 < n_tokens` AND the verified token matches `tokens[t + 1]` (continue verifying), or `false` to stop.
+    // On exit, `out_accepted` is the number of tokens committed to the session (1 <= out_accepted <= n_tokens),
+    // session state is exact for `pos0 + out_accepted`, and `taps` (if non-null) contains the `out_accepted` rows.
+    virtual bool forward_verify(
+        SessionHandle& session,
+        const int32_t* tokens,
+        int n_tokens,
+        int pos0,
+        const std::function<bool(int, const float*)>& accept_cb,
+        int& out_accepted,
+        std::string& err,
+        const TapCapture* taps = nullptr) = 0;
+};
+
+std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);
+#ifdef OBSIDIAN_HAS_METAL
+std::unique_ptr<ComputeBackend> create_metal_backend();
+#endif
+
+} // namespace obsidian

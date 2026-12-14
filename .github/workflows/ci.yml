@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos-apple-silicon-metal:
+    name: macOS 15 Apple Silicon (Metal + C++20)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure and Build (Metal Shaders + Objective-C++ + C++20)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Verify Metal Library and Run Unit Tests
+        run: |
+          ls -lh build/obsidian build/obsidian-bench build/obsidian.metallib build/test_kernels build/test_metal_parity
+          ./build/test_kernels
+
+  ubuntu-cpu:
+    name: Ubuntu Linux (CPU Reference + C++20)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Build Tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+
+      - name: Configure and Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Run Unit Tests
+        run: ./build/test_kernels
+
+  windows-cpu:
+    name: Windows (CPU Reference + C++20)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+      - name: Run Unit Tests
+        run: .\build\Release\test_kernels.exe

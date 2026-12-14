@@ -1,0 +1,462 @@
+#include "common.metal"
+
+// ============================================================================
+// QSA (Query-Sparse Attention) + FWHT-256 NVFP4 / INT8 / FP16 KV Cache Kernels
+// 10 of 40 layers (l % 4 == 3) - Constant-time O(2048) decode up to 1M context!
+// ============================================================================
+
+struct NormRopeParams {
+    uint64_t norm_off;
+    uint32_t n_rows;
+    uint32_t head_dim; // 256 or 128
+    uint32_t n_rot;    // 64
+    int32_t  pos;
+    float    theta_base;
+    float    eps;
+    uint32_t src_stride; // 2*head_dim when splitting q_full -> q_cur, else head_dim
+};
+
+// Fused Q/K split + RMSNorm + NeoX RoPE (head_dim <= 256 -> 1 threadgroup per head, 256 threads)
+kernel void qsa_norm_rope(
+    device const float*      src        [[buffer(0)]],
+    device const uchar*      dense_base [[buffer(1)]],
+    device float*            dst        [[buffer(2)]],
+    constant NormRopeParams& p          [[buffer(3)]],
+    uint                     row        [[threadgroup_position_in_grid]],
+    uint                     tid        [[thread_index_in_threadgroup]],
+    uint                     lane       [[thread_index_in_simdgroup]],
+    uint                     sg         [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.n_rows) return;
+    threadgroup float buf[256];
+    threadgroup float partials[8];
+
+    const uint d = tid;
+    float x = (d < p.head_dim) ? src[row * p.src_stride + d] : 0.0f;
+    float ss = simd_sum(x * x);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (lane < (p.head_dim + 31u) / 32u) ? partials[lane] : 0.0f;
+    tot = simd_sum(tot);
+    const float scale = rsqrt(tot / float(p.head_dim) + p.eps);
+
+    device const float* gamma = (device const float*)(dense_base + p.norm_off);
+    if (d < p.head_dim) buf[d] = x * scale * gamma[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (d < p.head_dim) {
+        float y = buf[d];
+        const uint half_rot = p.n_rot >> 1;
+        if (d < p.n_rot) {
+            const uint pair = d % half_rot;
+            const float theta_scale = pow(p.theta_base, -2.0f / float(p.n_rot));
+            const float ang = float(p.pos) * pow(theta_scale, float(pair));
+            const float c = cos(ang);
+            const float s = sin(ang);
+            const float a = buf[pair];
+            const float b = buf[pair + half_rot];
+            y = (d < half_rot) ? (a * c - b * s) : (a * s + b * c);
+        }
+        dst[row * p.head_dim + d] = y;
+    }
+}
+
+// KV append: FP16
+struct KvAppendParams {
+    int32_t  pos;
+    uint32_t n_kv_heads; // 2
+    uint32_t head_dim;   // 256
+};
+
+kernel void qsa_kv_append_fp16(
+    device const float*      k_cur  [[buffer(0)]],
+    device const float*      v_cur  [[buffer(1)]],
+    device half*             k_pool [[buffer(2)]],
+    device half*             v_pool [[buffer(3)]],
+    constant KvAppendParams& p      [[buffer(4)]],
+    uint2                    gid    [[thread_position_in_grid]])
+{
+    const uint d = gid.x;
+    const uint h = gid.y;
+    if (d >= p.head_dim || h >= p.n_kv_heads) return;
+    const uint64_t idx = (uint64_t(p.pos) * p.n_kv_heads + h) * p.head_dim + d;
+    k_pool[idx] = half(k_cur[h * p.head_dim + d]);
+    v_pool[idx] = half(v_cur[h * p.head_dim + d]);
+}
+
+// Helper: encode 16 floats into 1 NVFP4 sub-block (UE4M3 scale + 8 bytes E2M1 nibbles)
+inline uint8_t encode_e2m1(float v, float inv_s) {
+    uint8_t sign = (v < 0.0f) ? 8u : 0u;
+    float av = fabs(v) * inv_s;
+    uint8_t c = 0u;
+    if      (av < 0.25f) c = 0u;
+    else if (av < 0.75f) c = 1u;
+    else if (av < 1.25f) c = 2u;
+    else if (av < 1.75f) c = 3u;
+    else if (av < 2.50f) c = 4u;
+    else if (av < 3.50f) c = 5u;
+    else if (av < 5.00f) c = 6u;
+    else                 c = 7u;
+    return sign | c;
+}
+
+inline uint8_t find_ue4m3_scale(float amax) {
+    float target = amax / 6.0f;
+    if (target <= 0.0f) return 0u;
+    uint lo = 1u, hi = 126u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (2.0f * ue4m3_half_to_f32(uint8_t(mid)) < target) lo = mid + 1u;
+        else hi = mid;
+    }
+    return uint8_t(lo);
+}
+
+// KV append: FWHT-256 rotated NVFP4 (144 bytes/head -> 5.63 GiB for 1M context!)
+// Dispatch: grid = (n_kv_heads, 2, 1) [y=0 for K, y=1 for V], threadgroup = (256, 1, 1)
+kernel void qsa_kv_append_nvfp4(
+    device const float*      k_cur  [[buffer(0)]],
+    device const float*      v_cur  [[buffer(1)]],
+    device uchar*            k_pool [[buffer(2)]],
+    device uchar*            v_pool [[buffer(3)]],
+    constant KvAppendParams& p      [[buffer(4)]],
+    uint2                    tgid   [[threadgroup_position_in_grid]],
+    uint                     tid    [[thread_index_in_threadgroup]])
+{
+    threadgroup float tg[256];
+    const uint h = tgid.x;
+    const bool is_v = (tgid.y == 1u);
+    device const float* src = (is_v ? v_cur : k_cur) + h * 256u;
+    tg[tid] = src[tid];
+    tg_fwht256(tg, tid);
+
+    // 16 sub-blocks of 16 values: first 16 threads pack each sub-block cleanly
+    if (tid < 16u) {
+        const uint blk_i = tid >> 2;
+        const uint sub_i = tid & 3u;
+        const uint base  = tid * 16u;
+        float amax = 0.0f;
+        for (uint j = 0u; j < 16u; ++j) amax = max(amax, fabs(tg[base + j]));
+        const uint8_t sc = find_ue4m3_scale(amax);
+        const float real_s = 2.0f * ue4m3_half_to_f32(sc);
+        const float inv_s = (real_s > 0.0f) ? (1.0f / real_s) : 0.0f;
+
+        const uint64_t row = uint64_t(p.pos) * p.n_kv_heads + h;
+        device BlockNvfp4* blk = (device BlockNvfp4*)((is_v ? v_pool : k_pool) + row * 144u + blk_i * 36u);
+        blk->d[sub_i] = sc;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint8_t lo = encode_e2m1(tg[base + j],      inv_s);
+            uint8_t hi = encode_e2m1(tg[base + j + 8u], inv_s);
+            blk->qs[sub_i * 8u + j] = lo | (hi << 4);
+        }
+    }
+}
+
+// QSA Indexer block-4 append (exact match to native_qsa_indexer_body.inc!)
+// Dispatch: grid = (1, 1, 1), threadgroup = (128, 1, 1)
+struct IdxAppendParams {
+    uint64_t ikn_off;
+    int32_t  pos;
+    float    theta_base;
+    float    eps;
+};
+
+kernel void qsa_indexer_append(
+    device const float*       idx_raw    [[buffer(0)]],
+    device const uchar*       dense_base [[buffer(1)]],
+    device float*             idx_tail   [[buffer(2)]], // [3 * 128]
+    device float*             idx_dead   [[buffer(3)]], // [128]
+    device float*             idx_pooled [[buffer(4)]], // [max_blocks * 128]
+    constant IdxAppendParams& p          [[buffer(5)]],
+    uint                      d          [[thread_index_in_threadgroup]],
+    uint                      lane       [[thread_index_in_simdgroup]],
+    uint                      sg         [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float vals[128];
+    threadgroup float partials[4];
+
+    const int slot = p.pos % 4;
+    const float incoming = float(half(idx_raw[d]));
+    if (slot < 3) idx_tail[slot * 128 + int(d)] = incoming;
+    if (p.pos != 0 && slot != 3) return;
+
+    float sum = (p.pos == 0) ? incoming : idx_tail[d];
+    for (int j = 1; j < 4; ++j) {
+        sum += (p.pos == 0 || j == 3) ? incoming : idx_tail[j * 128 + int(d)];
+    }
+    const float mean = 0.25f * sum;
+
+    float ss = simd_sum(mean * mean);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = partials[0] + partials[1] + partials[2] + partials[3];
+    const float scale = rsqrt(tot / 128.0f + p.eps);
+
+    device const float* gamma = (device const float*)(dense_base + p.ikn_off);
+    vals[d] = mean * scale * gamma[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float y = vals[d];
+    const int b = p.pos / 4;
+    const int rpos = (p.pos == 0) ? 0 : (4 * b);
+    if (d < 64u) {
+        const uint pair = d % 32u;
+        const float theta_scale = pow(p.theta_base, -2.0f / 64.0f);
+        const float ang = float(rpos) * pow(theta_scale, float(pair));
+        const float c = cos(ang), s = sin(ang);
+        const float a = vals[pair], z = vals[pair + 32u];
+        y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);
+    }
+    idx_pooled[uint64_t(b) * 128u + d] = y;
+    if (p.pos == 0) idx_dead[d] = y;
+    else idx_pooled[uint64_t(b + 1) * 128u + d] = idx_dead[d];
+}
+
+// QSA Indexer block scoring: scores[b] = sum_{h=0..3} relu(dot(q_idx[h], pooled[b]))
+// Dispatch: grid = ((n_bid + 4) / 4, 1, 1), threadgroup = (128, 1, 1) -> 4 simdgroups (1 block per simdgroup)
+struct IdxScoreParams {
+    int32_t n_kv;
+    int32_t n_bid;
+};
+
+kernel void qsa_indexer_score(
+    device const float*      idx_pooled [[buffer(0)]],
+    device const float*      idx_dead   [[buffer(1)]],
+    device const float*      idx_q      [[buffer(2)]], // [4 * 128]
+    device float*            scores     [[buffer(3)]],
+    constant IdxScoreParams& p          [[buffer(4)]],
+    uint3                    tgid       [[threadgroup_position_in_grid]],
+    uint                     lane       [[thread_index_in_simdgroup]],
+    uint                     sg         [[simdgroup_index_in_threadgroup]])
+{
+    const int b = int(tgid.x * 4u + sg);
+    if (b > p.n_bid) return;
+
+    device const float4* k4 = (device const float4*)((b == p.n_bid) ? idx_dead : (idx_pooled + uint64_t(b) * 128u));
+    const float4 kv = k4[lane]; // 32 lanes * 4 = 128 floats!
+
+    float total = 0.0f;
+    #pragma unroll
+    for (uint h = 0u; h < 4u; ++h) {
+        device const float4* q4 = (device const float4*)(idx_q + h * 128u);
+        const float4 qv = q4[lane];
+        float d = simd_sum(dot(kv, qv));
+        if (d > 0.0f) total += d;
+    }
+    if (lane == 0u) {
+        if (b == p.n_bid && (p.n_kv % 4) != 0) total += 1e9f;
+        scores[b] = total;
+    }
+}
+
+// GPU Radix Top-K Block Selector for QSA (eliminates ALL CPU-GPU syncs at >2048 context!)
+// Converts IEEE-754 float scores to order-preserving uint32 keys, finds the exact threshold
+// via 4x 8-bit radix histogram passes in 1 threadgroup of 256 threads, then emits up to
+// `top_k` (2048) token cell IDs (expanding each selected 4-token block to its 4 cells).
+// Dispatch: grid = (1, 1, 1), threadgroup = (256, 1, 1)
+struct IdxSelectParams {
+    int32_t n_kv;
+    int32_t n_blocks; // n_bid + 1
+    int32_t top_k;    // 2048
+};
+
+inline uint32_t float_to_ordered_u32(float f) {
+    uint32_t u = as_type<uint32_t>(f);
+    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+kernel void qsa_indexer_select_topk(
+    device const float*       scores  [[buffer(0)]],
+    device int32_t*           sel_ids [[buffer(1)]],
+    constant IdxSelectParams& p       [[buffer(2)]],
+    uint                      tid     [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint hist[256];
+    threadgroup uint        prefix;
+    threadgroup uint        remain;
+    threadgroup atomic_uint out_cnt;
+
+    const int n_blocks = p.n_blocks;
+    const int k_blocks = (p.top_k + 3) / 4; // 512 blocks = 2048 tokens
+
+    if (tid == 0u) {
+        prefix = 0u;
+        remain = uint(min(k_blocks, n_blocks));
+        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4-pass MSB-first 8-bit radix select to find exact k_blocks-th largest ordered key
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        const uint pfx = prefix;
+
+        for (int b = int(tid); b < n_blocks; b += 256) {
+            uint key = float_to_ordered_u32(scores[b]);
+            if ((key & mask) == pfx) {
+                uint bucket = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint rem = remain;
+            for (int buck = 255; buck >= 0; --buck) {
+                uint c = atomic_load_explicit(&hist[buck], memory_order_relaxed);
+                if (c >= rem) {
+                    prefix = pfx | (uint(buck) << shift);
+                    remain = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint thresh = prefix;
+
+    // Pass 1: emit all blocks strictly greater than threshold
+    for (int b = int(tid); b < n_blocks; b += 256) {
+        uint key = float_to_ordered_u32(scores[b]);
+        if (key > thresh) {
+            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (int(slot_blk) < k_blocks) {
+                const int base = b * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = int(slot_blk) * 4 + c;
+                    if (idx < p.top_k) {
+                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : (p.n_kv - 1);
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 2: fill remaining slots with blocks equal to threshold
+    for (int b = int(tid); b < n_blocks; b += 256) {
+        uint key = float_to_ordered_u32(scores[b]);
+        if (key == thresh) {
+            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (int(slot_blk) < k_blocks) {
+                const int base = b * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = int(slot_blk) * 4 + c;
+                    if (idx < p.top_k) {
+                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : (p.n_kv - 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fused Online-Softmax FlashAttention GQA Decode + Inverse FWHT-256 + Q-Gate!
+// Supports FP16 (kv_fmt=0) AND FWHT-rotated NVFP4 (kv_fmt=2)!
+// Dispatch: grid = (n_heads, 1, 1) = (16, 1, 1), threadgroup = (256, 1, 1)
+// (1 thread per head_dim element d=0..255 -> holds entire q[256] & acc[256] in registers/tg!)
+struct QsaAttnParams {
+    uint32_t n_heads;    // 16
+    uint32_t n_kv_heads; // 2
+    uint32_t head_dim;   // 256
+    uint32_t n_sel;      // <= 2048
+    uint32_t kv_fmt;     // 0=FP16, 2=NVFP4-FWHT
+    uint32_t use_ids;    // 0=0..n_sel-1 contiguous, 1=sel_ids[i]
+    float    scale;      // 1/16 = 0.0625
+};
+
+kernel void qsa_decode_attn_gqa(
+    device const float*     q_cur    [[buffer(0)]], // [16 * 256]
+    device const float*     q_full   [[buffer(1)]], // [16 * 512]
+    device const uchar*     k_pool   [[buffer(2)]],
+    device const uchar*     v_pool   [[buffer(3)]],
+    device const int32_t*   sel_ids  [[buffer(4)]],
+    device float*           attn_out [[buffer(5)]], // [16 * 256]
+    constant QsaAttnParams& p        [[buffer(6)]],
+    uint                    head     [[threadgroup_position_in_grid]],
+    uint                    tid      [[thread_index_in_threadgroup]],
+    uint                    lane     [[thread_index_in_simdgroup]],
+    uint                    sg       [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float q_tg[256];
+    threadgroup float out_tg[256];
+    threadgroup float partials[8];
+
+    const uint gqa_ratio = p.n_heads / p.n_kv_heads;
+    const uint kvh = head / gqa_ratio;
+
+    q_tg[tid] = q_cur[head * 256u + tid];
+    if (p.kv_fmt == 2u) {
+        tg_fwht256(q_tg, tid); // <Hq, Hk> = <q, k>
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float qv = q_tg[tid];
+    float acc = 0.0f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    // Precompute NVFP4 block/sub-block indices for lane tid=0..255
+    const uint blk_i = tid >> 6;         // 0..3
+    const uint sub_i = (tid >> 4) & 3u;  // 0..3
+    const uint in_sub = tid & 15u;       // 0..15
+    const uint byte_j = in_sub & 7u;     // 0..7
+    const bool hi_nib = (in_sub >= 8u);
+
+    for (uint i = 0u; i < p.n_sel; ++i) {
+        const uint cell = (p.use_ids != 0u) ? uint(sel_ids[i]) : i;
+        const uint64_t row = uint64_t(cell) * p.n_kv_heads + kvh;
+
+        float kv = 0.0f;
+        float vv = 0.0f;
+        if (p.kv_fmt == 0u) {
+            device const half* kp = (device const half*)k_pool + row * 256u;
+            device const half* vp = (device const half*)v_pool + row * 256u;
+            kv = float(kp[tid]);
+            vv = float(vp[tid]);
+        } else {
+            device const BlockNvfp4* kb = (device const BlockNvfp4*)(k_pool + row * 144u + blk_i * 36u);
+            device const BlockNvfp4* vb = (device const BlockNvfp4*)(v_pool + row * 144u + blk_i * 36u);
+            const uchar kbyte = kb->qs[sub_i * 8u + byte_j];
+            const uchar vbyte = vb->qs[sub_i * 8u + byte_j];
+            const uchar knib = hi_nib ? (kbyte >> 4) : (kbyte & 0x0Fu);
+            const uchar vnib = hi_nib ? (vbyte >> 4) : (vbyte & 0x0Fu);
+            kv = ue4m3_half_to_f32(kb->d[sub_i]) * float(kValuesFp4[knib]);
+            vv = ue4m3_half_to_f32(vb->d[sub_i]) * float(kValuesFp4[vnib]);
+        }
+
+        // Dot product across all 256 dims via 8 simdgroups
+        float dp = simd_sum(qv * kv);
+        if (lane == 0u) partials[sg] = dp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (partials[0] + partials[1] + partials[2] + partials[3]
+                           + partials[4] + partials[5] + partials[6] + partials[7]) * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax update
+        const float m_new = max(m_run, score);
+        const float alpha = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+        const float beta  = exp(score - m_new);
+        acc   = fma(acc, alpha, vv * beta);
+        l_run = fma(l_run, alpha, beta);
+        m_run = m_new;
+    }
+
+    out_tg[tid] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
+    if (p.kv_fmt == 2u) {
+        tg_fwht256(out_tg, tid); // inverse FWHT
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Apply sigmoid output gate from q_full[head * 512 + 256 + tid]
+    const float raw_g = q_full[head * 512u + 256u + tid];
+    attn_out[head * 256u + tid] = out_tg[tid] * sigmoid_f32(raw_g);
+}

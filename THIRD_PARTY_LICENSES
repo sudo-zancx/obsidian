@@ -1,0 +1,11 @@
+# Third-Party Acknowledgments & Licenses
+
+Obsidian is an independent C++20 + Apple Metal inference engine implementing
+clean-room execution of `.basalt` v2 model packs on Apple Silicon.
+
+Format and algorithm references:
+- **Basalt** (`basalt` `.basalt` v2 pack format, `qwen4exp` architecture layout,
+  NVFP4/INT8/FP8 weight conventions, DFlash2 drafter layout)
+- **ggml / llama.cpp** (MIT License) - GGML `Q8_0` and `IQ4_NL` block layouts
+- **z-lab DFlash2** - parallel block speculative drafting architecture
+- **QSA / FlashAttention** - online-softmax grouped-query and sparse attention
