@@ -6,10 +6,14 @@ on:
   pull_request:
     branches: [ main ]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   macos-apple-silicon-metal:
-    name: macOS 15 Apple Silicon (Metal + C++20)
-    runs-on: macos-15
+    name: macOS Apple Silicon (Metal + C++20)
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
