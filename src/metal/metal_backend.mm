@@ -563,7 +563,7 @@ public:
                 return false;
             }
 
-            auto make_pso = [&](const char* fn, id<MTLComputePipelineState>& out) -> bool {
+            auto make_pso = [&](const char* fn, __strong id<MTLComputePipelineState>& out) -> bool {
                 id<MTLFunction> f = [lib_ newFunctionWithName:[NSString stringWithUTF8String:fn]];
                 if (!f) { err = std::string("missing Metal function: ") + fn; return false; }
                 NSError* pe = nil;
