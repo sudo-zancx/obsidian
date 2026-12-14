@@ -124,7 +124,7 @@ kernel void gdn_step_norm(
     device const uchar*      dense_base [[buffer(5)]],
     device float*            y_out      [[buffer(6)]], // [32 * 128]
     constant GdnStepParams&  p          [[buffer(7)]],
-    uint                     head       [[threadgroup_position_in_grid]],
+    uint2                    head2      [[threadgroup_position_in_grid]],
     uint2                    tid2       [[thread_position_in_threadgroup]],
     uint                     lane       [[thread_index_in_simdgroup]],
     uint                     sg         [[simdgroup_index_in_threadgroup]])
@@ -137,6 +137,7 @@ kernel void gdn_step_norm(
     threadgroup float red[RG][S];
     threadgroup float wsum[4];
 
+    const uint head = head2.x;
     const uint col = tid2.x; // 0..127
     const uint rg  = tid2.y; // 0..3
     const uint tid = rg * S + col;

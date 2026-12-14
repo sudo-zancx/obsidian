@@ -74,3 +74,34 @@ inline void tg_fwht256(threadgroup float* tg, uint tid) {
     tg[tid] *= (1.0f / 16.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+
+// Simdgroup-parallel NVFP4 row dot product (32 lanes cooperate over K/64 BlockNvfp4 blocks)
+inline float nvfp4_dot_row_simd(
+    device const uchar* row_ptr,
+    device const float* x,
+    uint K,
+    uint lane)
+{
+    const uint nb = K >> 6;
+    device const BlockNvfp4* blks = (device const BlockNvfp4*)row_ptr;
+    float acc = 0.0f;
+    for (uint b = lane; b < nb; b += 32u) {
+        const BlockNvfp4 blk = blks[b];
+        device const float* xb = x + b * 64u;
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            const float sc = ue4m3_half_to_f32(blk.d[s]);
+            float sub = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const uchar byte = blk.qs[s * 8u + j];
+                const float lo = float(kValuesFp4[byte & 0x0Fu]);
+                const float hi = float(kValuesFp4[byte >> 4]);
+                sub = fma(lo, xb[s * 16u + j], sub);
+                sub = fma(hi, xb[s * 16u + j + 8u], sub);
+            }
+            acc = fma(sc, sub, acc);
+        }
+    }
+    return simd_sum(acc);
+}
