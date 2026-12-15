@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if [ ! -x "./bin/obsidian" ]; then
+if [ ! -x "./build/obsidian" ]; then
     bash ./tools/mac_bringup.sh
 fi
 
@@ -17,4 +17,4 @@ if [ "$MEM_GB" -le 40 ]; then
 fi
 
 echo "[obsidian] Starting server with $CFG..."
-exec ./bin/obsidian serve --config "$CFG"
+exec ./build/obsidian serve --config "$CFG"
