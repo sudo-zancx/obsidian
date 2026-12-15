@@ -43,6 +43,8 @@ kernel void dflash2_gemm_q8_0(
     if (lane == 0u) {
         Y[uint64_t(t) * p.N + row] = acc;
     }
+}
+
 // Batched BF16 GEMM for DFlash2 (conv_a, conv_f, sel_h, or BF16 projections)
 // grid = ((N+3)/4, T, 1), threadgroup = (128, 1, 1)
 kernel void dflash2_gemm_bf16(
