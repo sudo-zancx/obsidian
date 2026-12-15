@@ -14,6 +14,16 @@
 
 namespace obsidian {
 
+inline const char* simd_isa_name() noexcept {
+#if defined(OBSIDIAN_SIMD_AVX2)
+    return "AVX2+FMA";
+#elif defined(OBSIDIAN_SIMD_NEON)
+    return "ARM64 NEON";
+#else
+    return "Scalar";
+#endif
+}
+
 #if defined(OBSIDIAN_SIMD_AVX2)
 inline float hsum256_ps(__m256 v) noexcept {
     __m128 hi = _mm256_extractf128_ps(v, 1);

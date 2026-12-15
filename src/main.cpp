@@ -1,20 +1,26 @@
 #include "obsidian/config.hpp"
 #include "obsidian/engine.hpp"
 #include "obsidian/server.hpp"
+#include "obsidian/simd_dot.hpp"
 #include "obsidian/vision.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace obsidian;
 
+static constexpr const char* kObsidianVersion = "0.3.0";
+
 static void print_usage() {
     std::printf(
-        "Obsidian - Apple Silicon Metal Inference Engine (.basalt v2 native)\n"
+        "Obsidian %s - Apple Silicon Metal Inference Engine (.basalt v2 native)\n"
         "Usage:\n"
+        "  obsidian doctor  [<model.basalt>]\n"
         "  obsidian inspect <model.basalt>\n"
         "  obsidian vision  <model.basalt> [--image file.ppm|file.bmp]\n"
         "  obsidian run     <model.basalt> --prompt \"...\" [options]\n"
@@ -31,10 +37,13 @@ static void print_usage() {
         "  --model-name <name>      Served model ID (default: qwen4-35b-a3b)\n"
         "  --max-tokens <N>         Max generation tokens for `run` (default: 128)\n"
         "  --temp <F>               Sampling temperature (default: 0.7, 0 = greedy)\n"
+        "  --stop <str>             Stop sequence (repeatable)\n"
         "  --greedy                 Deterministic argmax decoding\n"
         "  --no-think               Disable <think> reasoning block\n"
         "  --cpu                    Force CPU reference backend\n"
         "  --threads <N>            CPU worker threads (default: auto)\n"
+        "  --version                Print version and build capabilities\n",
+        kObsidianVersion
     );
 }
 
@@ -61,6 +70,47 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "-h" || cmd == "--help") {
         print_usage();
+        return 0;
+    }
+    if (cmd == "-v" || cmd == "--version") {
+        std::printf("obsidian %s | backend=%s | cpu_simd=%s | threads=%u\n",
+                    kObsidianVersion,
+#ifdef OBSIDIAN_HAS_METAL
+                    "Apple Metal 3.1/3.2 + C++20",
+#else
+                    "CPU Reference + C++20",
+#endif
+                    simd_isa_name(),
+                    std::thread::hardware_concurrency());
+        return 0;
+    }
+
+    if (cmd == "doctor") {
+#ifdef OBSIDIAN_HAS_METAL
+        print_metal_doctor_report();
+#else
+        std::printf("Obsidian Hardware Doctor (CPU Reference Build)\n");
+        std::printf("  Active SIMD ISA        : %s\n", simd_isa_name());
+        std::printf("  Hardware Threads       : %u\n", std::thread::hardware_concurrency());
+#endif
+        ModelConfig cfg;
+        auto p36 = plan_memory_for_apple_silicon(cfg, MemProfile::M5_36GB, 524288, KvFormat::NVFP4);
+        auto p48 = plan_memory_for_apple_silicon(cfg, MemProfile::M5_48GB, 1048576, KvFormat::NVFP4);
+        std::printf("  36 GB M5 Max Plan      : %s\n", p36.summary().c_str());
+        std::printf("  48 GB M5 Max Plan      : %s\n", p48.summary().c_str());
+        if (argc >= 3 && argv[2][0] != '-') {
+            BasaltFile bf;
+            std::string err;
+            if (!bf.open(argv[2], err)) {
+                std::fprintf(stderr, "  Model Integrity Check  : FAIL (%s)\n", err.c_str());
+                return 1;
+            }
+            const bool has_df = (bf.find_section("dflash2") != nullptr);
+            const bool has_vis = (bf.find_section("vision/mmproj") != nullptr);
+            std::printf("  Model Integrity Check  : PASS (%s, %.2f GiB, %zu sections, dflash2=%s, vision=%s)\n",
+                        argv[2], static_cast<double>(bf.file_size()) / double(1ull << 30),
+                        bf.sections().size(), has_df ? "yes" : "no", has_vis ? "yes" : "no");
+        }
         return 0;
     }
 
@@ -164,6 +214,7 @@ int main(int argc, char** argv) {
         else if (a == "--slots" && i + 1 < argc) { rc.slots = std::atoi(argv[++i]); }
         else if (a == "--max-tokens" && i + 1 < argc) { sp.max_tokens = std::atoi(argv[++i]); }
         else if (a == "--temp" && i + 1 < argc) { sp.temperature = std::strtof(argv[++i], nullptr); if (sp.temperature <= 0.0f) sp.greedy = true; }
+        else if (a == "--stop" && i + 1 < argc) { sp.stop.push_back(argv[++i]); }
         else if (a == "--greedy") { sp.greedy = true; sp.temperature = 0.0f; }
         else if (a == "--no-think") { enable_thinking = false; rc.server.enable_thinking = false; }
         else if (a == "--dflash2") { rc.use_dflash2 = true; }

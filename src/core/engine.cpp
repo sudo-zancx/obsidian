@@ -58,8 +58,13 @@ bool ObsidianEngine::init(
     }
 
     logits_.resize(static_cast<size_t>(model_.config().vocab_size));
-    metrics_ = EngineMetrics{};
-    metrics_.num_slots = pool_.num_slots();
+    {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        metrics_ = EngineMetrics{};
+        metrics_.num_slots = pool_.num_slots();
+        metrics_.kv_bytes_used = pool_.total_kv_bytes();
+        metrics_.slot_cached_tokens.assign(static_cast<size_t>(pool_.num_slots()), 0);
+    }
     return true;
 }
 
@@ -69,29 +74,32 @@ void ObsidianEngine::clear_session() {
     if (dflash2_.loaded()) dflash2_.reset();
     if (dflash2_gpu_) backend_->reset_dflash2_gpu();
     dflash2_slot_id_ = -1;
+    std::lock_guard<std::mutex> mlk(metrics_mu_);
+    metrics_.kv_bytes_used = pool_.total_kv_bytes();
+    metrics_.slot_cached_tokens.assign(static_cast<size_t>(pool_.num_slots()), 0);
 }
 
 EngineMetrics ObsidianEngine::metrics() const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> mlk(metrics_mu_);
     EngineMetrics m = metrics_;
-    m.num_slots = pool_.num_slots();
-    m.kv_bytes_used = pool_.total_kv_bytes();
-    m.slot_cached_tokens.clear();
-    m.slot_cached_tokens.reserve(static_cast<size_t>(pool_.num_slots()));
-    for (int i = 0; i < pool_.num_slots(); ++i) {
-        m.slot_cached_tokens.push_back(static_cast<int>(pool_.slot(i).cached_tokens.size()));
-    }
+    m.active_requests = active_requests_.load(std::memory_order_relaxed);
     return m;
 }
 
 int32_t ObsidianEngine::sample_token(const float* logits, int vocab_size, const SamplingParams& sp, std::mt19937_64& rng) const {
-    if (sp.greedy || sp.temperature <= 0.0f) {
+    if (vocab_size <= 0 || !logits) return 0;
+    auto argmax_finite = [&]() -> int32_t {
         int32_t best = 0;
         float best_v = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < vocab_size; ++i) {
-            if (logits[i] > best_v) { best_v = logits[i]; best = i; }
+            const float v = logits[i];
+            if (std::isfinite(v) && v > best_v) { best_v = v; best = i; }
         }
         return best;
+    };
+
+    if (sp.greedy || sp.temperature <= 0.0f) {
+        return argmax_finite();
     }
 
     const int k = std::clamp(sp.top_k > 0 ? sp.top_k : 40, 1, vocab_size);
@@ -101,8 +109,10 @@ int32_t ObsidianEngine::sample_token(const float* logits, int vocab_size, const 
     int min_idx = 0;
 
     for (int i = 0; i < vocab_size; ++i) {
-        if (logits[i] > min_top) {
-            top[min_idx] = {logits[i], i};
+        const float v = logits[i];
+        if (!std::isfinite(v)) continue;
+        if (v > min_top) {
+            top[min_idx] = {v, i};
             min_top = top[0].v;
             min_idx = 0;
             for (int j = 1; j < k; ++j) {
@@ -111,27 +121,36 @@ int32_t ObsidianEngine::sample_token(const float* logits, int vocab_size, const 
         }
     }
     std::sort(top.begin(), top.end(), [](const Cand& a, const Cand& b) { return a.v > b.v; });
+    if (!std::isfinite(top[0].v)) return 0;
 
-    const float inv_t = 1.0f / sp.temperature;
+    const float temp = std::max(sp.temperature, 1e-5f);
+    const float inv_t = 1.0f / temp;
     const float max_l = top[0].v;
-    std::vector<float> probs(static_cast<size_t>(k));
+    std::vector<float> probs(static_cast<size_t>(k), 0.0f);
     float sum = 0.0f;
     for (int i = 0; i < k; ++i) {
-        probs[i] = std::exp((top[i].v - max_l) * inv_t);
-        sum += probs[i];
+        if (!std::isfinite(top[i].v)) continue;
+        const float p = std::exp((top[i].v - max_l) * inv_t);
+        if (std::isfinite(p)) {
+            probs[i] = p;
+            sum += p;
+        }
     }
+    if (!(sum > 0.0f) || !std::isfinite(sum)) return top[0].id;
     for (float& p : probs) p /= sum;
 
-    const float min_thresh = probs[0] * sp.min_p;
+    const float min_p = std::clamp(sp.min_p, 0.0f, 1.0f);
+    const float top_p = std::clamp(sp.top_p, 0.01f, 1.0f);
+    const float min_thresh = probs[0] * min_p;
     float cum = 0.0f;
     int keep = 0;
     for (int i = 0; i < k; ++i) {
         if (i > 0 && probs[i] < min_thresh) break;
         cum += probs[i];
         keep = i + 1;
-        if (cum >= sp.top_p) break;
+        if (cum >= top_p) break;
     }
-    if (keep <= 0) keep = 1;
+    if (keep <= 0 || !(cum > 0.0f)) return top[0].id;
 
     std::uniform_real_distribution<float> dist(0.0f, cum);
     float r = dist(rng);
@@ -167,14 +186,38 @@ bool ObsidianEngine::eval_prompt_logits(
 
 bool ObsidianEngine::generate(
     const std::vector<int32_t>& prompt_tokens,
-    const SamplingParams& sp,
+    const SamplingParams& sp_in,
     const std::function<bool(int32_t, const std::string&)>& on_token,
     GenerateResult& out,
     std::string& err)
 {
+    struct ActiveGuard {
+        std::atomic<int>& counter;
+        ActiveGuard(std::atomic<int>& c) : counter(c) { counter.fetch_add(1, std::memory_order_relaxed); }
+        ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
+    } active_guard(active_requests_);
+
     std::lock_guard<std::mutex> lk(mu_);
     out = GenerateResult{};
     if (prompt_tokens.empty()) { err = "empty prompt"; return false; }
+    if (static_cast<int>(prompt_tokens.size()) >= plan_.max_ctx) {
+        err = "prompt (" + std::to_string(prompt_tokens.size()) + " tokens) exceeds context window ("
+            + std::to_string(plan_.max_ctx) + ")";
+        return false;
+    }
+    const int vocab_size = model_.config().vocab_size;
+    for (int32_t t : prompt_tokens) {
+        if (t < 0 || t >= vocab_size) {
+            err = "prompt contains out-of-range token id: " + std::to_string(t);
+            return false;
+        }
+    }
+
+    SamplingParams sp = sp_in;
+    sp.max_tokens = std::clamp(sp.max_tokens, 1, std::max(1, plan_.max_ctx - static_cast<int>(prompt_tokens.size())));
+    if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) sp.temperature = 0.0f;
+    if (sp.temperature <= 0.0f) sp.greedy = true;
+
     out.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
     // Acquire best-matching slot from SessionPool (longest exact prefix match or LRU)
@@ -182,6 +225,31 @@ bool ObsidianEngine::generate(
     SessionSlot& sl = pool_.slot(match.slot_id);
     const size_t common = match.matched_prefix;
     out.cached_tokens = static_cast<int>(common);
+
+    auto sync_pool_metrics = [&]() {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        metrics_.num_slots = pool_.num_slots();
+        metrics_.kv_bytes_used = pool_.total_kv_bytes();
+        metrics_.slot_cached_tokens.resize(static_cast<size_t>(pool_.num_slots()));
+        for (int i = 0; i < pool_.num_slots(); ++i) {
+            metrics_.slot_cached_tokens[static_cast<size_t>(i)] = static_cast<int>(pool_.slot(i).cached_tokens.size());
+        }
+    };
+
+    auto fail_and_recover = [&]() -> bool {
+        // Self-heal: never leave a half-advanced KV/GDN/DFlash2 state in the slot after an error
+        sl.handle->reset();
+        sl.cached_tokens.clear();
+        if (dflash2_.loaded()) dflash2_.reset();
+        if (dflash2_gpu_) backend_->reset_dflash2_gpu();
+        dflash2_slot_id_ = -1;
+        {
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            metrics_.failed_requests++;
+        }
+        sync_pool_metrics();
+        return false;
+    };
 
     // Reset DFlash2 ring if we switched slots or evicted a slot
     if (match.needed_reset || match.slot_id != dflash2_slot_id_) {
@@ -217,7 +285,7 @@ bool ObsidianEngine::generate(
             nullptr,
             err,
             spec_on ? &prompt_taps : nullptr)) {
-        return false;
+        return fail_and_recover();
     }
     out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
     sl.cached_tokens = prompt_tokens;
@@ -228,7 +296,7 @@ bool ObsidianEngine::generate(
             std::string gerr;
             if (!backend_->dflash2_commit_gpu(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows, gerr)) {
                 err = gerr;
-                return false;
+                return fail_and_recover();
             }
         } else {
             dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
@@ -241,6 +309,21 @@ bool ObsidianEngine::generate(
 
     bool in_think = false;
     bool finished = false;
+
+    auto record_success_metrics = [&]() {
+        {
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            metrics_.total_requests++;
+            metrics_.total_prompt_tokens += static_cast<uint64_t>(out.prompt_tokens);
+            metrics_.total_cached_tokens += static_cast<uint64_t>(out.cached_tokens);
+            metrics_.total_generated_tokens += static_cast<uint64_t>(out.generated_tokens);
+            metrics_.total_prefill_ms += out.prefill_ms;
+            metrics_.total_decode_ms += out.decode_ms;
+            metrics_.total_spec_rounds += static_cast<uint64_t>(out.spec_rounds);
+            metrics_.total_spec_accepted += static_cast<uint64_t>(out.spec_accepted);
+        }
+        sync_pool_metrics();
+    };
 
     auto emit_token = [&](int32_t tok) -> bool {
         if (tokenizer_.is_stop_token(tok)) {
@@ -256,6 +339,19 @@ bool ObsidianEngine::generate(
         else if (in_think) out.thinking += piece;
         else out.text += piece;
 
+        // Check user-supplied stop sequences against visible answer text
+        if (!in_think && !sp.stop.empty()) {
+            for (const auto& st : sp.stop) {
+                if (!st.empty() && out.text.size() >= st.size() &&
+                    out.text.compare(out.text.size() - st.size(), st.size(), st) == 0) {
+                    out.text.resize(out.text.size() - st.size());
+                    out.stop_reason = "stop_sequence";
+                    finished = true;
+                    return false;
+                }
+            }
+        }
+
         if (on_token && !on_token(tok, piece)) {
             out.stop_reason = "cancelled";
             finished = true;
@@ -269,15 +365,10 @@ bool ObsidianEngine::generate(
         return true;
     };
 
-    int32_t anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+    int32_t anchor = sample_token(logits_.data(), vocab_size, sp, rng);
     if (!emit_token(anchor)) {
         out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
-        metrics_.total_requests++;
-        metrics_.total_prompt_tokens += static_cast<uint64_t>(out.prompt_tokens);
-        metrics_.total_cached_tokens += static_cast<uint64_t>(out.cached_tokens);
-        metrics_.total_generated_tokens += static_cast<uint64_t>(out.generated_tokens);
-        metrics_.total_prefill_ms += out.prefill_ms;
-        metrics_.total_decode_ms += out.decode_ms;
+        record_success_metrics();
         return true;
     }
 
@@ -289,10 +380,10 @@ bool ObsidianEngine::generate(
                 break;
             }
             if (!backend_->forward_token(*sl.handle, anchor, next_pos, logits_.data(), nullptr, err)) {
-                return false;
+                return fail_and_recover();
             }
             sl.cached_tokens.push_back(anchor);
-            anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+            anchor = sample_token(logits_.data(), vocab_size, sp, rng);
             if (!emit_token(anchor)) break;
         }
     } else {
@@ -312,9 +403,11 @@ bool ObsidianEngine::generate(
             const int rem_tok = sp.max_tokens - out.generated_tokens;
             const int W = std::min({B, rem_ctx, rem_tok + 1});
             if (W <= 1) {
-                if (!backend_->forward_token(*sl.handle, anchor, pos0, logits_.data(), nullptr, err)) return false;
+                if (!backend_->forward_token(*sl.handle, anchor, pos0, logits_.data(), nullptr, err)) {
+                    return fail_and_recover();
+                }
                 sl.cached_tokens.push_back(anchor);
-                anchor = sample_token(logits_.data(), model_.config().vocab_size, sp, rng);
+                anchor = sample_token(logits_.data(), vocab_size, sp, rng);
                 emit_token(anchor);
                 break;
             }
@@ -326,7 +419,7 @@ bool ObsidianEngine::generate(
                 std::string gerr;
                 if (!backend_->dflash2_draft_gpu(anchor, pos0, av.empty() ? nullptr : av.data(), static_cast<int>(av.size()), draft_ids, draft_conf, gerr)) {
                     err = gerr;
-                    return false;
+                    return fail_and_recover();
                 }
             } else {
                 dflash2_.draft(anchor, pos0, draft_ids, draft_conf);
@@ -352,7 +445,7 @@ bool ObsidianEngine::generate(
                     W,
                     pos0,
                     [&](int t, const float* logits_t) -> bool {
-                        const int32_t target_tok = sample_token(logits_t, model_.config().vocab_size, sp, rng);
+                        const int32_t target_tok = sample_token(logits_t, vocab_size, sp, rng);
                         next_anchor = target_tok;
                         if (!emit_token(target_tok)) {
                             return false;
@@ -365,7 +458,7 @@ bool ObsidianEngine::generate(
                     accepted,
                     err,
                     &vtaps)) {
-                return false;
+                return fail_and_recover();
             }
 
             out.spec_rounds++;
@@ -380,7 +473,7 @@ bool ObsidianEngine::generate(
                     std::string gerr;
                     if (!backend_->dflash2_commit_session_taps_gpu(*sl.handle, accepted, pos0, gerr)) {
                         err = gerr;
-                        return false;
+                        return fail_and_recover();
                     }
                 } else {
                     dflash2_.commit(verify_taps_buf.data(), accepted, pos0);
@@ -395,15 +488,7 @@ bool ObsidianEngine::generate(
     }
 
     out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
-
-    metrics_.total_requests++;
-    metrics_.total_prompt_tokens += static_cast<uint64_t>(out.prompt_tokens);
-    metrics_.total_cached_tokens += static_cast<uint64_t>(out.cached_tokens);
-    metrics_.total_generated_tokens += static_cast<uint64_t>(out.generated_tokens);
-    metrics_.total_prefill_ms += out.prefill_ms;
-    metrics_.total_decode_ms += out.decode_ms;
-    metrics_.total_spec_rounds += static_cast<uint64_t>(out.spec_rounds);
-    metrics_.total_spec_accepted += static_cast<uint64_t>(out.spec_accepted);
+    record_success_metrics();
     return true;
 }
 

@@ -56,13 +56,20 @@ double MemoryPlan::estimated_wired_gib() const {
 std::string MemoryPlan::summary() const {
     char buf[512];
     const char* kv_s = (kv_format == KvFormat::NVFP4) ? "NVFP4-FWHT" : (kv_format == KvFormat::INT8 ? "INT8" : "FP16");
+    char ple_buf[64];
+    if (ple_resident_ram) {
+        std::snprintf(ple_buf, sizeof(ple_buf), "RAM (10.73 GiB)");
+    } else {
+        std::snprintf(ple_buf, sizeof(ple_buf), "NVMe-LRU (%llu MiB, 1.1 KB/tok)",
+                      static_cast<unsigned long long>(ple_lru_bytes >> 20));
+    }
     std::snprintf(buf, sizeof(buf),
         "Profile=%dGB (host=%.1f GiB, wired_budget=%.1f GiB) | Experts=100%%-GPU (16.88 GiB) | "
         "PLE=%s | KV=%s max_ctx=%d (elastic start=%d) | EstWired=%.2f GiB",
         static_cast<int>(profile),
         static_cast<double>(system_ram_bytes) / double(1ull << 30),
         static_cast<double>(target_wired_budget) / double(1ull << 30),
-        ple_resident_ram ? "RAM (10.73 GiB)" : "NVMe-LRU (128 MiB, 1.1 KB/tok)",
+        ple_buf,
         kv_s, max_ctx, kv_initial_cells, estimated_wired_gib());
     return buf;
 }

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace obsidian {
@@ -334,6 +335,7 @@ struct MetalQsaState {
     }
 
     bool init(id<MTLDevice> d, int max_c, int init_c, KvFormat fmt, int n_kv, int hd, int idim) {
+        if (!d || max_c <= 0) return false;
         dev = d;
         kv_fmt = (fmt == KvFormat::INT8) ? KvFormat::NVFP4 : fmt;
         max_ctx = max_c;
@@ -343,13 +345,21 @@ struct MetalQsaState {
         capacity = 0;
         idx_tail = alloc_shared(dev, static_cast<uint64_t>(3 * idx_dim) * 4, "qsa_idx_tail");
         idx_dead = alloc_shared(dev, static_cast<uint64_t>(idx_dim) * 4, "qsa_idx_dead");
+        if (!idx_tail || !idx_dead) return false;
         return ensure_capacity(std::min(max_c, std::max(init_c, 4096)));
     }
 
     bool ensure_capacity(int need) {
         if (need <= capacity) return true;
-        int new_cap = std::max(capacity, 8192);
-        while (new_cap < need) new_cap = std::min(max_ctx, new_cap * 2);
+        if (max_ctx <= 0 || need > max_ctx) return false;
+        int new_cap = std::min(max_ctx, std::max(capacity, 8192));
+        while (new_cap < need) {
+            if (new_cap >= max_ctx / 2) {
+                new_cap = max_ctx;
+                break;
+            }
+            new_cap *= 2;
+        }
 
         const uint64_t kv_bytes = static_cast<uint64_t>(new_cap) * n_kv_heads * row_bytes();
         const uint64_t pool_bytes = static_cast<uint64_t>(new_cap / 4 + 2) * idx_dim * 4;
@@ -444,7 +454,8 @@ struct MetalSession : public SessionHandle {
             replay_gdn_gate[i] = alloc_shared(dev, static_cast<uint64_t>(8 * cfg.ssm_v_heads) * 4, "replay_gate");
             replay_gdn_beta[i] = alloc_shared(dev, static_cast<uint64_t>(8 * cfg.ssm_v_heads) * 4, "replay_beta");
             replay_z_gdn[i]    = alloc_shared(dev, static_cast<uint64_t>(8 * cfg.ssm_value_dim) * 4, "replay_z");
-            if (!gdn_state[i] || !gdn_conv[i] || !snap_gdn_state[i] || !snap_gdn_conv[i]) return false;
+            if (!gdn_state[i] || !gdn_conv[i] || !snap_gdn_state[i] || !snap_gdn_conv[i] ||
+                !replay_qkv[i] || !replay_gdn_gate[i] || !replay_gdn_beta[i] || !replay_z_gdn[i]) return false;
         }
         qsa.resize(n_qsa);
         snap_qsa_tail.resize(n_qsa);
@@ -455,6 +466,7 @@ struct MetalSession : public SessionHandle {
             snap_qsa_tail[i]  = alloc_shared(dev, static_cast<uint64_t>(3 * cfg.idx_dim) * 4, "snap_qsa_tail");
             snap_qsa_dead[i]  = alloc_shared(dev, static_cast<uint64_t>(cfg.idx_dim) * 4, "snap_qsa_dead");
             replay_idx_raw[i] = alloc_shared(dev, static_cast<uint64_t>(8 * cfg.idx_dim) * 4, "replay_idx_raw");
+            if (!snap_qsa_tail[i] || !snap_qsa_dead[i] || !replay_idx_raw[i]) return false;
         }
 
         const uint64_t HCD = static_cast<uint64_t>(cfg.hc) * cfg.n_embd;
@@ -510,7 +522,14 @@ struct MetalSession : public SessionHandle {
         exp_parts_b     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * cfg.n_embd * 4, "exp_parts_b");
         logits_buf    = alloc_shared(dev, 8ull * static_cast<uint64_t>(cfg.vocab_size) * 4, "logits_b");
         taps_buf      = alloc_shared(dev, B * 8ull * static_cast<uint64_t>(cfg.n_embd) * 4, "taps_b");
-        return true;
+        return ple_hist && snap_ple_hist && replay_ple_norm &&
+               tok_ids_b && R && xn && hc_lo && hc_gate && mixed && block_out && inject &&
+               ple_emb && ple_key && ple_val && ple_gated && ple_norm &&
+               qkv && h_gdn && z_gdn && y_gdn && gdn_gate && gdn_beta &&
+               q_full && q_cur && k_cur && v_cur && idx_raw && idx_q && idx_scores && sel_ids && attn_out &&
+               router_logits && top_ids && top_w && shexp_gate && shexp_up && shexp_out && ff_act &&
+               moe_n_active && moe_active_exp && moe_bucket_off && moe_bucket_tok && moe_bucket_slot && exp_parts_b &&
+               logits_buf && taps_buf;
     }
 
     void reset() override {
@@ -693,12 +712,30 @@ public:
     {
         @autoreleasepool {
             const auto& cfg = model_->config();
+            if (T <= 0 || T > kMaxBatch) {
+                err = "invalid batch size T=" + std::to_string(T);
+                return false;
+            }
+            if (emit_all_logits && T > 8) {
+                err = "emit_all_logits requires T <= 8";
+                return false;
+            }
+            if (pos0 < 0) {
+                err = "invalid negative pos0";
+                return false;
+            }
+            for (int t = 0; t < T; ++t) {
+                if (tokens[t] < 0 || tokens[t] >= cfg.vocab_size) {
+                    err = "token id out of range: " + std::to_string(tokens[t]);
+                    return false;
+                }
+            }
             const uint32_t H   = static_cast<uint32_t>(cfg.n_embd);
             const uint32_t HC  = static_cast<uint32_t>(cfg.hc);
             const uint32_t HCD = HC * H;
 
             for (auto& q : s.qsa) {
-                if (!q.ensure_capacity(pos0 + T)) { err = "elastic KV growth OOM"; return false; }
+                if (!q.ensure_capacity(pos0 + T)) { err = "elastic KV growth OOM or context exceeded"; return false; }
             }
 
             // Copy token IDs & host-side PLE gather for all T tokens into Unified Memory
@@ -712,7 +749,9 @@ public:
             }
 
             id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            if (!cb) { err = "Metal commandBuffer creation failed"; return false; }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) { err = "Metal computeCommandEncoder creation failed"; return false; }
 
             auto dispatch = [&](id<MTLComputePipelineState> pso, MTLSize tg_cnt, MTLSize tg_sz) {
                 [enc setComputePipelineState:pso];
@@ -1335,9 +1374,25 @@ public:
             }
             std::memcpy(s.snap_ple_hist.contents, s.ple_hist.contents, s.ple_hist.length);
 
+            auto restore_snapshot = [&]() {
+                for (int i = 0; i < n_gdn; ++i) {
+                    std::memcpy(s.gdn_state[i].contents, s.snap_gdn_state[i].contents, s.gdn_state[i].length);
+                    std::memcpy(s.gdn_conv[i].contents,  s.snap_gdn_conv[i].contents,  s.gdn_conv[i].length);
+                }
+                for (int i = 0; i < n_qsa; ++i) {
+                    std::memcpy(s.qsa[i].idx_tail.contents, s.snap_qsa_tail[i].contents, s.qsa[i].idx_tail.length);
+                    std::memcpy(s.qsa[i].idx_dead.contents, s.snap_qsa_dead[i].contents, s.qsa[i].idx_dead.length);
+                }
+                std::memcpy(s.ple_hist.contents, s.snap_ple_hist.contents, s.ple_hist.length);
+                s.ple_prev[0] = saved_ple_prev[0];
+                s.ple_prev[1] = saved_ple_prev[1];
+                s.cur_pos = pos0;
+            };
+
             // 2. Run ALL W tokens in ONE batched GPU forward pass!
             std::vector<float> logits_batch(static_cast<size_t>(W) * static_cast<size_t>(cfg.vocab_size));
             if (!forward_batch_internal(s, tokens, W, pos0, true, false, true, logits_batch.data(), taps, err)) {
+                restore_snapshot();
                 return false;
             }
 
@@ -1356,15 +1411,7 @@ public:
 
             // 5. Partial acceptance (out_accepted < W): restore snapshot and replay ONLY lightweight
             //    recurrent state updates for tokens [0 .. out_accepted - 1] (zero GEMMs, ~0.06 ms!)
-            for (int i = 0; i < n_gdn; ++i) {
-                std::memcpy(s.gdn_state[i].contents, s.snap_gdn_state[i].contents, s.gdn_state[i].length);
-                std::memcpy(s.gdn_conv[i].contents,  s.snap_gdn_conv[i].contents,  s.gdn_conv[i].length);
-            }
-            for (int i = 0; i < n_qsa; ++i) {
-                std::memcpy(s.qsa[i].idx_tail.contents, s.snap_qsa_tail[i].contents, s.qsa[i].idx_tail.length);
-                std::memcpy(s.qsa[i].idx_dead.contents, s.snap_qsa_dead[i].contents, s.qsa[i].idx_dead.length);
-            }
-            std::memcpy(s.ple_hist.contents, s.snap_ple_hist.contents, s.ple_hist.length);
+            restore_snapshot();
 
             // Replay PLE history shift on CPU Unified Memory (72 KiB, exact)
             const uint32_t HCD = static_cast<uint32_t>(cfg.hc * cfg.n_embd);
@@ -1381,7 +1428,9 @@ public:
 
             // Replay GDN & QSA indexer states on GPU in one tiny command buffer
             id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            if (!cb) { err = "Metal replay commandBuffer creation failed"; return false; }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) { err = "Metal replay computeCommandEncoder creation failed"; return false; }
             auto dispatch = [&](id<MTLComputePipelineState> pso, MTLSize tg_cnt, MTLSize tg_sz) {
                 [enc setComputePipelineState:pso];
                 [enc dispatchThreadgroups:tg_cnt threadsPerThreadgroup:tg_sz];
@@ -1434,6 +1483,11 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                restore_snapshot();
+                err = std::string("Metal replay command buffer error: ") + [[cb.error localizedDescription] UTF8String];
+                return false;
+            }
 
             s.ple_prev[0] = saved_ple_prev[0];
             s.ple_prev[1] = saved_ple_prev[1];
@@ -1503,6 +1557,15 @@ public:
             df_out_ids_  = alloc_shared(dev_, static_cast<uint64_t>(D1) * 4, "df_out_ids");
             df_out_conf_ = alloc_shared(dev_, static_cast<uint64_t>(D1) * 4, "df_out_conf");
 
+            if (!df_taps_in_ || !df_ctx_ || !df_ctx_n_ || !df_x_ || !df_xn_ || !df_dyn_ || !df_conv_out_ ||
+                !df_q_ || !df_kb_ || !df_vb_ || !df_attn_out_ || !df_tmp_ || !df_gate_ || !df_up_ ||
+                !df_selh_ || !df_vocab_ || !df_partials_ || !df_topk_ids_ || !df_topk_lp_ ||
+                !df_out_ids_ || !df_out_conf_) {
+                err = "dflash2-metal: scratch buffer allocation failed (OOM)";
+                df_ = nullptr;
+                return false;
+            }
+
             df_has_committed_ = false;
             df_min_pos_ = 0;
             df_vocab_uploaded_ = 0;
@@ -1537,7 +1600,9 @@ public:
                 const uint64_t taps_byte_off = static_cast<uint64_t>(off) * K_fc * sizeof(float);
 
                 id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+                if (!cb) { err = "dflash2_commit_gpu: commandBuffer creation failed"; return false; }
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (!enc) { err = "dflash2_commit_gpu: computeCommandEncoder creation failed"; return false; }
 
                 auto enc_df_mat = [&](const Dflash2Mat& m, id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, int T) {
                     DflashGemmParams gp{m.section_off, uint32_t(T), uint32_t(m.cols), uint32_t(m.rows)};
@@ -1633,16 +1698,21 @@ public:
             const int cap = df_->ring_cap();
 
             // Incrementally append any new context tokens into Unified Memory shortlist buffer
-            if (active_vocab && n_vocab > df_vocab_uploaded_) {
+            const int max_v = model_->config().vocab_size;
+            const int clamped_vocab = (active_vocab && n_vocab > 0) ? std::min(n_vocab, max_v) : 0;
+            if (clamped_vocab < df_vocab_uploaded_) df_vocab_uploaded_ = 0;
+            if (active_vocab && clamped_vocab > df_vocab_uploaded_) {
                 uint32_t* dst = static_cast<uint32_t*>(df_vocab_.contents);
                 std::memcpy(dst + df_vocab_uploaded_,
                             active_vocab + df_vocab_uploaded_,
-                            static_cast<size_t>(n_vocab - df_vocab_uploaded_) * sizeof(uint32_t));
-                df_vocab_uploaded_ = n_vocab;
+                            static_cast<size_t>(clamped_vocab - df_vocab_uploaded_) * sizeof(uint32_t));
+                df_vocab_uploaded_ = clamped_vocab;
             }
 
             id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            if (!cb) { err = "dflash2_draft_gpu: commandBuffer creation failed"; return false; }
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) { err = "dflash2_draft_gpu: computeCommandEncoder creation failed"; return false; }
 
             auto enc_df_mat = [&](const Dflash2Mat& m, id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, uint32_t T) {
                 DflashGemmParams gp{m.section_off, T, uint32_t(m.cols), uint32_t(m.rows)};
@@ -1785,8 +1855,8 @@ public:
             enc_df_mat(df_->sel_h_mat(), df_xn_, 0, df_selh_, D1);
 
             // 5. GPU Head INT8 Shortlist Top-16 (2 stages)
-            const bool use_list = (active_vocab != nullptr && n_vocab > 0);
-            const uint32_t scored_n = use_list ? uint32_t(n_vocab) : uint32_t(model_->config().vocab_size);
+            const bool use_list = (active_vocab != nullptr && clamped_vocab > 0);
+            const uint32_t scored_n = use_list ? uint32_t(clamped_vocab) : uint32_t(model_->config().vocab_size);
             DflashHeadParams hp{model_->lm_head.codes_section_off, model_->lm_head.scales_section_off,
                                 D1, N, scored_n, use_list ? 1u : 0u, 256u};
             [enc setBuffer:buf_head_i8_ offset:0 atIndex:0];
@@ -1923,6 +1993,50 @@ private:
 
 std::unique_ptr<ComputeBackend> create_metal_backend() {
     return std::make_unique<MetalBackend>();
+}
+
+void print_metal_doctor_report() {
+    @autoreleasepool {
+        uint64_t mem_bytes = 0;
+        size_t mlen = sizeof(mem_bytes);
+        sysctlbyname("hw.memsize", &mem_bytes, &mlen, nullptr, 0);
+        uint32_t wired_mb = 0;
+        size_t wlen = sizeof(wired_mb);
+        const bool has_wired = (sysctlbyname("iogpu.wired_limit_mb", &wired_mb, &wlen, nullptr, 0) == 0);
+
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        std::printf("Obsidian Hardware Doctor (Apple Silicon / Metal)\n");
+        std::printf("  Host Unified RAM       : %.1f GiB\n", static_cast<double>(mem_bytes) / double(1ull << 30));
+        if (has_wired) {
+            std::printf("  iogpu.wired_limit_mb   : %u MiB%s\n", wired_mb, wired_mb == 0 ? " (macOS default)" : "");
+        }
+        if (!dev) {
+            std::printf("  Metal GPU              : NONE DETECTED (CPU reference fallback only)\n");
+            return;
+        }
+        const double rec_gib = static_cast<double>(dev.recommendedMaxWorkingSetSize) / double(1ull << 30);
+        const double max_buf = static_cast<double>(dev.maxBufferLength) / double(1ull << 30);
+        const char* family = "Apple7 or older";
+        if ([dev supportsFamily:MTLGPUFamilyApple9]) family = "Apple9+ (M3/M4/M5 Dynamic Caching + Fast MMA)";
+        else if ([dev supportsFamily:MTLGPUFamilyApple8]) family = "Apple8 (M2)";
+        else if ([dev supportsFamily:MTLGPUFamilyApple7]) family = "Apple7 (M1)";
+
+        std::printf("  Metal GPU              : %s\n", [dev.name UTF8String]);
+        std::printf("  GPU Family             : %s\n", family);
+        std::printf("  Unified Memory         : %s\n", dev.hasUnifiedMemory ? "YES (zero-copy mmap enabled)" : "NO");
+        std::printf("  Recommended WorkingSet : %.2f GiB\n", rec_gib);
+        std::printf("  Max Single MTLBuffer   : %.2f GiB\n", max_buf);
+        if (rec_gib < 23.0) {
+            std::printf("  [ACTION RECOMMENDED]   : Raise wired GPU cap before serving 35B MoE:\n");
+            if (mem_bytes >= (44ull << 30)) {
+                std::printf("                           sudo sysctl iogpu.wired_limit_mb=40960\n");
+            } else {
+                std::printf("                           sudo sysctl iogpu.wired_limit_mb=30720\n");
+            }
+        } else {
+            std::printf("  [STATUS]               : READY for 100%% GPU-resident Qwen4-35B-A3B NVFP4!\n");
+        }
+    }
 }
 
 } // namespace obsidian

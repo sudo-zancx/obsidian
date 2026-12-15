@@ -32,17 +32,20 @@ struct JsonParser {
     const char* p;
     const char* end;
     std::string err;
+    int depth = 0;
+    static constexpr int kMaxDepth = 64;
 
     void skip_ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
     }
 
     bool parse_val(JsonValue& out) {
+        if (depth >= kMaxDepth) { err = "json nesting depth exceeded"; return false; }
         skip_ws();
         if (p >= end) { err = "unexpected EOF"; return false; }
         char c = *p;
-        if (c == '{') return parse_obj(out);
-        if (c == '[') return parse_arr(out);
+        if (c == '{') { ++depth; bool ok = parse_obj(out); --depth; return ok; }
+        if (c == '[') { ++depth; bool ok = parse_arr(out); --depth; return ok; }
         if (c == '"') {
             std::string s;
             if (!parse_str(s)) return false;
@@ -403,6 +406,11 @@ bool BasaltFile::open(const std::string& path, std::string& err) {
         s.name.assign(re.name, nlen);
         s.offset = re.offset;
         s.size   = re.size;
+        if (s.offset > file_size_ || s.size > file_size_ - s.offset) {
+            err = "corrupt or truncated .basalt file: section '" + s.name + "' extends past EOF";
+            close();
+            return false;
+        }
         std::memcpy(s.sha256, re.sha256, 32);
         section_map_[s.name] = sections_.size();
         sections_.push_back(std::move(s));

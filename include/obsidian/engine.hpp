@@ -6,6 +6,7 @@
 #include "obsidian/session_pool.hpp"
 #include "obsidian/tokenizer.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@ struct SamplingParams {
     int   max_tokens  = 2048;
     uint64_t seed     = 42;
     bool  greedy      = false;
+    std::vector<std::string> stop;
 };
 
 struct GenerateResult {
@@ -43,6 +45,8 @@ struct GenerateResult {
 
 struct EngineMetrics {
     uint64_t total_requests = 0;
+    uint64_t failed_requests = 0;
+    int      active_requests = 0;
     uint64_t total_prompt_tokens = 0;
     uint64_t total_cached_tokens = 0;
     uint64_t total_generated_tokens = 0;
@@ -108,6 +112,8 @@ private:
     std::vector<float> logits_;
     EngineMetrics metrics_;
     mutable std::mutex mu_;
+    mutable std::mutex metrics_mu_;
+    std::atomic<int> active_requests_{0};
 };
 
 } // namespace obsidian

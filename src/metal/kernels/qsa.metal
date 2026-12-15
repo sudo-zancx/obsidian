@@ -331,7 +331,7 @@ kernel void qsa_indexer_select_topk(
                 for (int c = 0; c < 4; ++c) {
                     const int idx = int(slot_blk) * 4 + c;
                     if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : (p.n_kv - 1);
+                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : -1;
                     }
                 }
             }
@@ -349,7 +349,7 @@ kernel void qsa_indexer_select_topk(
                 for (int c = 0; c < 4; ++c) {
                     const int idx = int(slot_blk) * 4 + c;
                     if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : (p.n_kv - 1);
+                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : -1;
                     }
                 }
             }
@@ -411,7 +411,9 @@ kernel void qsa_decode_attn_gqa(
     const bool hi_nib = (in_sub >= 8u);
 
     for (uint i = 0u; i < p.n_sel; ++i) {
-        const uint cell = (p.use_ids != 0u) ? uint(sel_ids[i]) : i;
+        const int32_t raw_cell = (p.use_ids != 0u) ? sel_ids[i] : int32_t(i);
+        if (raw_cell < 0) continue;
+        const uint cell = uint(raw_cell);
         const uint64_t row = uint64_t(cell) * p.n_kv_heads + kvh;
 
         float kv = 0.0f;

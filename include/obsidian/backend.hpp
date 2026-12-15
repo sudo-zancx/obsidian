@@ -112,6 +112,7 @@ public:
 std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);
 #ifdef OBSIDIAN_HAS_METAL
 std::unique_ptr<ComputeBackend> create_metal_backend();
+void print_metal_doctor_report();
 #endif
 
 } // namespace obsidian

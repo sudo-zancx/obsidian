@@ -2,6 +2,7 @@
 #include "obsidian/config.hpp"
 #include "obsidian/model.hpp"
 #include "obsidian/quant.hpp"
+#include "obsidian/server.hpp"
 #include "obsidian/session_pool.hpp"
 #include "obsidian/simd_dot.hpp"
 #include "obsidian/vision.hpp"
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <vector>
 
 using namespace obsidian;
@@ -223,6 +225,119 @@ int main() {
         std::printf("[PASS] M5 Max 48GB plan: %s\n", p48.summary().c_str());
     }
 
-    std::printf("\nALL 9 KERNEL, SIMD, POOL, VISION & PLANNER UNIT TESTS PASSED!\n");
+    // 10. Adversarial JSON parser fuzzing (depth bomb, truncated escapes, random garbage)
+    {
+        std::string deep(500, '[');
+        deep.append(500, ']');
+        JsonValue jv;
+        std::string jerr;
+        CHECK(!parse_json(deep, jv, jerr), "JSON depth bomb must fail cleanly");
+        CHECK(jerr.find("depth") != std::string::npos, "JSON depth error message");
+
+        const char* bad_inputs[] = {
+            "", "{", "[", "{\"a\":", "\"unterminated", "\"\\u12\"", "\"\\x00\"",
+            "[1,2,]", "{\"k\":true,}", "{\"a\":1 2}", "{\"a\":\"\\uD800\\uZZZZ\"}",
+            "{\"k\":tru}", "{\"k\":fals}", "{\"k\":nul}", "}}}}"
+        };
+        for (const char* s : bad_inputs) {
+            CHECK(!parse_json(s, jv, jerr), "malformed JSON must reject cleanly");
+        }
+
+        // Valid escaped unicode & nested payload
+        CHECK(parse_json("{\"msg\":\"hi\\n\\u0041\\uD83D\\uDE80\",\"n\":-12.5e2,\"ok\":true}", jv, jerr), "valid unicode JSON");
+        CHECK(jv.get("msg")->as_str().find("hi\nA") == 0, "unicode decode");
+
+        // 500 deterministic random mutated inputs must never crash or trigger UB
+        std::mt19937 rng(0xB051D1A4u);
+        const char alphabet[] = "{}[],:\"-0123456789truefalsn\\u\t\n\r x";
+        for (int it = 0; it < 500; ++it) {
+            const int len = static_cast<int>(rng() % 96);
+            std::string fuzz;
+            fuzz.reserve(static_cast<size_t>(len));
+            for (int j = 0; j < len; ++j) fuzz.push_back(alphabet[rng() % (sizeof(alphabet) - 1)]);
+            JsonValue tmp;
+            std::string terr;
+            (void)parse_json(fuzz, tmp, terr);
+        }
+        std::printf("[PASS] Adversarial JSON fuzzing (depth-500 bomb + 515 malformed inputs)\n");
+    }
+
+    // 11. Adversarial HTTP header parser fuzzing
+    {
+        ParsedHttpHeader h;
+        std::string herr;
+        CHECK(parse_http_header_block(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:8089\r\nContent-Length: 42\r\nContent-Type: application/json",
+            h, herr), "valid HTTP header");
+        CHECK(h.method == "POST" && h.path == "/v1/chat/completions" && h.has_content_length && h.content_length == 42, "parsed HTTP fields");
+
+        const char* bad_hdrs[] = {
+            "",
+            "GARBAGE",
+            "GET relative/path HTTP/1.1",
+            "GET /health HTTP/2.0",
+            "POST /v1/messages HTTP/1.1\r\nContent-Length: -5",
+            "POST /v1/messages HTTP/1.1\r\nContent-Length: 12abc",
+            "POST /v1/messages HTTP/1.1\r\nContent-Length: 99999999999999999999999999999",
+            "POST /v1/messages HTTP/1.1\r\nBadHeaderNoColon",
+            "POST /v1/messages HTTP/1.1\r\n:empty-key"
+        };
+        for (const char* bh : bad_hdrs) {
+            CHECK(!parse_http_header_block(bh, h, herr), "malformed HTTP header must reject");
+        }
+        std::printf("[PASS] Adversarial HTTP header parser fuzzing (overflow, bad CL, bad version)\n");
+    }
+
+    // 12. Multi-slot SessionPool 10K-iteration stress + truncated .basalt guard
+    {
+        std::mt19937 rng(42);
+        const int n_slots = 4;
+        std::vector<std::vector<int32_t>> slots(static_cast<size_t>(n_slots));
+        std::vector<uint64_t> lru(static_cast<size_t>(n_slots), 0);
+        uint64_t seq = 0;
+        for (int step = 0; step < 10000; ++step) {
+            const int conv = static_cast<int>(rng() % 6);
+            const int len = 4 + static_cast<int>(rng() % 24);
+            std::vector<int32_t> prompt(static_cast<size_t>(len));
+            prompt[0] = 1000 + conv;
+            for (int j = 1; j < len; ++j) prompt[static_cast<size_t>(j)] = conv * 100 + j;
+
+            SlotMatch m = select_best_slot(slots, lru, prompt);
+            CHECK(m.slot_id >= 0 && m.slot_id < n_slots, "stress slot_id bounds");
+            CHECK(m.matched_prefix < prompt.size(), "stress matched_prefix strictly < prompt len");
+            if (!m.needed_reset && m.matched_prefix > 0) {
+                CHECK(slots[static_cast<size_t>(m.slot_id)].size() == m.matched_prefix, "exact prefix cache hit");
+                for (size_t j = 0; j < m.matched_prefix; ++j) {
+                    CHECK(slots[static_cast<size_t>(m.slot_id)][j] == prompt[j], "prefix token equality");
+                }
+            }
+            slots[static_cast<size_t>(m.slot_id)] = prompt;
+            lru[static_cast<size_t>(m.slot_id)] = ++seq;
+        }
+
+        // Verify truncated / corrupt .basalt file fails cleanly without crash
+        const std::string bad_path = "test_corrupt_basalt.tmp";
+        {
+            std::vector<uint8_t> fake(65536, 0);
+            std::memcpy(fake.data(), "BASALTMF", 8);
+            uint32_t ver = 2, cnt = 1;
+            std::memcpy(fake.data() + 8, &ver, 4);
+            std::memcpy(fake.data() + 12, &cnt, 4);
+            std::memcpy(fake.data() + 64, "experts", 7);
+            uint64_t off = 65536, sz = 1048576; // extends past EOF!
+            std::memcpy(fake.data() + 64 + 64, &off, 8);
+            std::memcpy(fake.data() + 64 + 72, &sz, 8);
+            std::ofstream ofs(bad_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(fake.data()), static_cast<std::streamsize>(fake.size()));
+        }
+        BasaltFile bf;
+        std::string berr;
+        const bool opened = bf.open(bad_path, berr);
+        std::remove(bad_path.c_str());
+        CHECK(!opened && berr.find("EOF") != std::string::npos, "truncated .basalt section must reject cleanly");
+        std::printf("[PASS] SessionPool 10K-iteration stress + truncated .basalt integrity guard\n");
+    }
+
+    std::printf("\nALL 12 KERNEL, SIMD, POOL, VISION, FUZZ & INTEGRITY TESTS PASSED!\n");
     return 0;
 }

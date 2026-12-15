@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Package macOS Apple Silicon (arm64 + Metal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ninja
+      - run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          ./build/test_kernels
+      - name: Create macOS arm64 tarball
+        run: |
+          STAGE="obsidian-${GITHUB_REF_NAME}-macos-arm64"
+          mkdir -p "$STAGE/configs"
+          cp build/obsidian build/obsidian-bench build/obsidian.metallib build/test_metal_parity "$STAGE/"
+          cp configs/*.json "$STAGE/configs/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            obsidian-*-macos-arm64.tar.gz
+            obsidian-*-macos-arm64.tar.gz.sha256
+
+  build-linux-x64:
+    name: Package Linux x86_64 (CPU Reference)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+      - run: |
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          ./build/test_kernels
+      - name: Create Linux x86_64 tarball
+        run: |
+          STAGE="obsidian-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "$STAGE/configs"
+          cp build/obsidian build/obsidian-bench "$STAGE/"
+          cp configs/*.json "$STAGE/configs/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+          sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            obsidian-*-linux-x86_64.tar.gz
+            obsidian-*-linux-x86_64.tar.gz.sha256
+
+  build-windows-x64:
+    name: Package Windows x86_64 (CPU Reference)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          .\build\Release\test_kernels.exe
+      - name: Create Windows x86_64 zip
+        shell: pwsh
+        run: |
+          $stage = "obsidian-$($env:GITHUB_REF_NAME)-windows-x86_64"
+          New-Item -ItemType Directory -Force "$stage\configs" | Out-Null
+          Copy-Item build\Release\obsidian.exe, build\Release\obsidian-bench.exe "$stage\"
+          Copy-Item configs\*.json "$stage\configs\"
+          Copy-Item README.md, LICENSE, THIRD_PARTY_LICENSES "$stage\"
+          Compress-Archive -Path "$stage" -DestinationPath "$stage.zip" -Force
+          (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLower() + "  $stage.zip" | Out-File -Encoding ascii "$stage.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            obsidian-*-windows-x86_64.zip
+            obsidian-*-windows-x86_64.zip.sha256
+
+  publish-release:
+    needs: [build-macos-arm64, build-linux-x64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "Obsidian ${GITHUB_REF_NAME}" \
+            --generate-notes

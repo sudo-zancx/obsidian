@@ -36,8 +36,11 @@ cmake --build build -j
 echo "[obsidian] Running kernel and planner unit tests..."
 ./build/test_kernels
 
+echo "[obsidian] Running hardware doctor..."
+./build/obsidian doctor
+
 echo "[obsidian] Build complete! Binaries:"
-ls -lh ./bin/obsidian ./bin/obsidian-bench ./bin/obsidian.metallib 2>/dev/null || ls -lh ./build/obsidian ./build/obsidian-bench
+ls -lh ./build/obsidian ./build/obsidian-bench ./build/obsidian.metallib ./build/test_kernels ./build/test_metal_parity
 
 if [ "$MEM_GB" -le 40 ]; then
     echo ""
@@ -45,12 +48,12 @@ if [ "$MEM_GB" -le 40 ]; then
     echo "  Raise wired GPU limit to 30 GB for maximum KV headroom:"
     echo "    sudo sysctl iogpu.wired_limit_mb=30720"
     echo "  Then launch:"
-    echo "    ./bin/obsidian serve --config configs/m5max_36gb.json"
+    echo "    ./build/obsidian serve --config configs/m5max_36gb.json"
 else
     echo ""
     echo "[obsidian] Tip for 48 GB+ Unified Memory:"
     echo "  Raise wired GPU limit to 40 GB for full 1M context headroom:"
     echo "    sudo sysctl iogpu.wired_limit_mb=40960"
     echo "  Then launch:"
-    echo "    ./bin/obsidian serve --config configs/m5max_48gb.json"
+    echo "    ./build/obsidian serve --config configs/m5max_48gb.json"
 fi

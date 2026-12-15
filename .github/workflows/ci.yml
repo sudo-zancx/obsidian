@@ -25,9 +25,11 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
 
-      - name: Verify Metal Library and Run Unit Tests
+      - name: Verify Metal Library, Doctor, and Unit Tests
         run: |
           ls -lh build/obsidian build/obsidian-bench build/obsidian.metallib build/test_kernels build/test_metal_parity
+          ./build/obsidian --version
+          ./build/obsidian doctor
           ./build/test_kernels
 
   ubuntu-cpu:
@@ -44,8 +46,35 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
 
-      - name: Run Unit Tests
-        run: ./build/test_kernels
+      - name: Run Doctor and Unit Tests
+        run: |
+          ./build/obsidian --version
+          ./build/obsidian doctor
+          ./build/test_kernels
+
+  ubuntu-sanitizers:
+    name: Ubuntu Linux (ASan + UBSan Fuzz & Stress)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Build Tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang
+
+      - name: Configure and Build with ASan + UBSan
+        run: |
+          cmake -S . -B build-san -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j
+
+      - name: Run Sanitizer Unit, Fuzz, and Stress Suite
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./build-san/test_kernels
 
   windows-cpu:
     name: Windows (CPU Reference + C++20)
@@ -58,5 +87,8 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --config Release
 
-      - name: Run Unit Tests
-        run: .\build\Release\test_kernels.exe
+      - name: Run Doctor and Unit Tests
+        run: |
+          .\build\Release\obsidian.exe --version
+          .\build\Release\obsidian.exe doctor
+          .\build\Release\test_kernels.exe
