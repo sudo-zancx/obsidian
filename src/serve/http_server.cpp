@@ -43,6 +43,66 @@ std::atomic<bool> g_shutdown_requested{false};
 std::atomic<int>  g_active_conns{0};
 std::atomic<uint64_t> g_call_seq{1};
 
+// Returns the byte length of the longest prefix of `s` that does not end in an
+// incomplete trailing UTF-8 multi-byte sequence (1..3 bytes of a 2..4 byte char).
+size_t utf8_complete_prefix_len(const std::string& s) {
+    const size_t n = s.size();
+    if (n == 0) return 0;
+    // Scan back at most 3 bytes to locate the start byte of the trailing sequence.
+    size_t back = 0;
+    while (back < 3 && back < n && (static_cast<unsigned char>(s[n - 1 - back]) & 0xC0u) == 0x80u) {
+        ++back;
+    }
+    if (back == n) return n;  // all continuation bytes (orphan), let sanitize_utf8 handle
+    const size_t lead_idx = n - 1 - back;
+    const unsigned char lead = static_cast<unsigned char>(s[lead_idx]);
+    size_t expected = 1;
+    if ((lead & 0x80u) == 0x00u) expected = 1;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+    else return n;  // invalid lead byte, do not stall
+    const size_t have = n - lead_idx;
+    return (have < expected) ? lead_idx : n;
+}
+
+// Ensure valid UTF-8 output (replaces any genuinely malformed/truncated byte with U+FFFD).
+std::string sanitize_utf8(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        if ((c & 0xE0u) == 0xC0u && c >= 0xC2u) len = 2;
+        else if ((c & 0xF0u) == 0xE0u) len = 3;
+        else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u) len = 4;
+        bool valid = (len >= 2 && i + len <= n);
+        if (valid) {
+            for (size_t k = 1; k < len; ++k) {
+                if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if (valid) {
+            out.append(s, i, len);
+            i += len;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+        }
+    }
+    return out;
+}
+
 void on_signal(int) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
 }
@@ -690,7 +750,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.3\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.6.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -1075,6 +1135,20 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
             static const std::string kOpenTag = "<tool_call>";
             static const std::string kCloseTag = "</tool_call>";
+            std::string think_utf8_buf;
+
+            auto emit_think_text = [&](const std::string& t) -> bool {
+                if (t.empty()) return true;
+                const std::string clean = sanitize_utf8(t);
+                if (is_anthropic) {
+                    ensure_block("thinking");
+                    return safe_send(
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                        + std::to_string(block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""
+                        + json_escape(clean) + "\"}}\n\n");
+                }
+                return send_openai_delta("\"reasoning_content\":\"" + json_escape(clean) + "\"");
+            };
 
             const bool ok = engine.generate_multimodal(ids, visual_spans, sp, [&](int32_t, const std::string& piece) -> bool {
                 prefill_active.store(false, std::memory_order_relaxed);
@@ -1086,19 +1160,22 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     return true;
                 }
                 if (piece == "</think>") {
+                    if (!think_utf8_buf.empty()) {
+                        if (!emit_think_text(think_utf8_buf)) return false;
+                        think_utf8_buf.clear();
+                    }
                     in_think = false;
                     close_block();
                     return true;
                 }
                 if (in_think) {
-                    if (is_anthropic) {
-                        ensure_block("thinking");
-                        return safe_send(
-                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
-                            + std::to_string(block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""
-                            + json_escape(piece) + "\"}}\n\n");
+                    think_utf8_buf += piece;
+                    const size_t safe_n = utf8_complete_prefix_len(think_utf8_buf);
+                    if (safe_n > 0) {
+                        if (!emit_think_text(think_utf8_buf.substr(0, safe_n))) return false;
+                        think_utf8_buf.erase(0, safe_n);
                     }
-                    return send_openai_delta("\"reasoning_content\":\"" + json_escape(piece) + "\"");
+                    return true;
                 }
 
                 // Intercept <tool_call>...</tool_call> cleanly even if split across tokens
@@ -1108,7 +1185,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                         const size_t open = pending_buf.find(kOpenTag);
                         if (open != std::string::npos) {
                             if (open > 0) {
-                                if (!emit_visible_text(pending_buf.substr(0, open))) return false;
+                                if (!emit_visible_text(sanitize_utf8(pending_buf.substr(0, open)))) return false;
                             }
                             tool_buf = pending_buf.substr(open + kOpenTag.size());
                             pending_buf.clear();
@@ -1126,7 +1203,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                             }
                             break;
                         }
-                        // Hold back only a trailing prefix that could start "<tool_call>"
+                        // Hold back any trailing prefix that could start "<tool_call>" OR incomplete UTF-8 char
                         size_t hold = 0;
                         const size_t max_check = std::min(pending_buf.size(), kOpenTag.size() - 1);
                         for (size_t k = max_check; k >= 1; --k) {
@@ -1135,9 +1212,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                                 break;
                             }
                         }
-                        const size_t flush_n = pending_buf.size() - hold;
+                        size_t flush_n = pending_buf.size() - hold;
+                        if (flush_n > 0 && hold == 0) {
+                            flush_n = utf8_complete_prefix_len(pending_buf);
+                        }
                         if (flush_n > 0) {
-                            if (!emit_visible_text(pending_buf.substr(0, flush_n))) return false;
+                            if (!emit_visible_text(sanitize_utf8(pending_buf.substr(0, flush_n)))) return false;
                             pending_buf.erase(0, flush_n);
                         }
                         break;
@@ -1173,16 +1253,20 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 return;
             }
 
-            // Flush any held partial text or unclosed trailing tool_call
+            // Flush any held partial text, thinking carry buffer, or unclosed trailing tool_call
+            if (!think_utf8_buf.empty()) {
+                emit_think_text(think_utf8_buf);
+                think_utf8_buf.clear();
+            }
             if (in_tool_call && !tool_buf.empty()) {
                 ParsedToolCall tc;
                 if (parse_single_tool_call_body(tool_buf, tc)) {
                     emit_tool_call_sse(tc);
                 } else {
-                    emit_visible_text(kOpenTag + tool_buf);
+                    emit_visible_text(sanitize_utf8(kOpenTag + tool_buf));
                 }
             } else if (!pending_buf.empty()) {
-                emit_visible_text(pending_buf);
+                emit_visible_text(sanitize_utf8(pending_buf));
             }
 
             if (is_anthropic) {
