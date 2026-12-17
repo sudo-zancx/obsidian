@@ -2,6 +2,7 @@
 
 #include "obsidian/basalt_format.hpp"
 
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -24,7 +25,21 @@ bool load_run_config_json(const std::string& path, RunConfig& cfg, std::string& 
         err = "config: root must be a JSON object";
         return false;
     }
-    if (auto* v = root.get("model")) cfg.model_path = v->as_str();
+    if (auto* v = root.get("model")) {
+        cfg.model_path = v->as_str();
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path mp(cfg.model_path);
+        if (!cfg.model_path.empty() && mp.is_relative() && !fs::exists(mp, ec)) {
+            fs::path cfg_dir = fs::weakly_canonical(fs::path(path), ec).parent_path();
+            if (!cfg_dir.empty()) {
+                fs::path c1 = cfg_dir / mp;
+                fs::path c2 = cfg_dir.parent_path() / mp;
+                if (fs::exists(c1, ec)) cfg.model_path = fs::weakly_canonical(c1, ec).string();
+                else if (fs::exists(c2, ec)) cfg.model_path = fs::weakly_canonical(c2, ec).string();
+            }
+        }
+    }
     if (auto* v = root.get("profile")) {
         const std::string p = v->as_str();
         if (p == "36g" || p == "36gb") cfg.profile = MemProfile::M5_36GB;
