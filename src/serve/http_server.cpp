@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -618,7 +619,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         }
     } guard{cli};
 
-    set_socket_timeouts(cli, 60, 120);
+    set_socket_timeouts(cli, 60, 600);
 
     ParsedHttpHeader hdr;
     std::string body, rerr;
@@ -654,7 +655,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.5.1\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.5.2\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
@@ -689,7 +690,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.1\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.2\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -943,6 +944,34 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
         if (stream) {
             send_sse_headers(cli);
+            std::mutex sock_mu;
+            auto safe_send = [&](const std::string& s) -> bool {
+                std::lock_guard<std::mutex> slk(sock_mu);
+                return send_str(cli, s);
+            };
+            // Send immediate SSE comment + 2s keepalive heartbeats during prefill so clients (Hermes, httpx, proxies)
+            // never mark long-context prefills as "stale" or time out waiting for the first token!
+            std::atomic<bool> prefill_active{true};
+            safe_send(": obsidian-prefill\n\n");
+            std::thread hb_thread([&]() {
+                while (prefill_active.load(std::memory_order_relaxed) &&
+                       !g_shutdown_requested.load(std::memory_order_relaxed)) {
+                    for (int i = 0; i < 20 && prefill_active.load(std::memory_order_relaxed); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                    if (!prefill_active.load(std::memory_order_relaxed)) break;
+                    if (!safe_send(": keepalive\n\n")) break;
+                }
+            });
+            struct HbGuard {
+                std::atomic<bool>& flag;
+                std::thread& th;
+                ~HbGuard() {
+                    flag.store(false, std::memory_order_relaxed);
+                    if (th.joinable()) th.join();
+                }
+            } hb_guard{prefill_active, hb_thread};
+
             int block_idx = 0;
             bool block_open = false;
             bool in_think = false;
@@ -953,7 +982,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             int emitted_tool_calls = 0;
 
             if (is_anthropic) {
-                send_str(cli,
+                safe_send(
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_obsidian\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
                     + json_escape(cfg.served_model) + "\",\"content\":[],\"usage\":{\"input_tokens\":"
                     + std::to_string(ids.size()) + ",\"output_tokens\":0}}}\n\n");
@@ -961,11 +990,11 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             auto ensure_block = [&](const char* kind) {
                 if (!is_anthropic || block_open) return;
                 if (std::strcmp(kind, "thinking") == 0) {
-                    send_str(cli,
+                    safe_send(
                         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
                         + std::to_string(block_idx) + ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
                 } else {
-                    send_str(cli,
+                    safe_send(
                         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
                         + std::to_string(block_idx) + ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
                 }
@@ -973,7 +1002,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             };
             auto close_block = [&]() {
                 if (!is_anthropic || !block_open) return;
-                send_str(cli,
+                safe_send(
                     "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
                     + std::to_string(block_idx) + "}\n\n");
                 block_open = false;
@@ -990,13 +1019,13 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     sent_role = true;
                 }
                 o << delta_fields << "},\"finish_reason\":null}]}\n\n";
-                return send_str(cli, o.str());
+                return safe_send(o.str());
             };
             auto emit_visible_text = [&](const std::string& txt) -> bool {
                 if (txt.empty()) return true;
                 if (is_anthropic) {
                     ensure_block("text");
-                    return send_str(cli,
+                    return safe_send(
                         "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
                         + std::to_string(block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\""
                         + json_escape(txt) + "\"}}\n\n");
@@ -1017,7 +1046,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                       << block_idx << "}\n\n";
                     block_idx++;
                     emitted_tool_calls++;
-                    return send_str(cli, o.str());
+                    return safe_send(o.str());
                 }
                 const int idx = emitted_tool_calls++;
                 std::ostringstream d;
@@ -1031,6 +1060,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             static const std::string kCloseTag = "</tool_call>";
 
             const bool ok = engine.generate_multimodal(ids, visual_spans, sp, [&](int32_t, const std::string& piece) -> bool {
+                prefill_active.store(false, std::memory_order_relaxed);
                 if (g_shutdown_requested.load(std::memory_order_relaxed)) return false;
                 if (piece == "<think>") {
                     in_think = true;
@@ -1045,7 +1075,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 if (in_think) {
                     if (is_anthropic) {
                         ensure_block("thinking");
-                        return send_str(cli,
+                        return safe_send(
                             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
                             + std::to_string(block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""
                             + json_escape(piece) + "\"}}\n\n");
@@ -1112,12 +1142,15 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 }
             }, res, gerr);
 
+            prefill_active.store(false, std::memory_order_relaxed);
+            if (hb_thread.joinable()) hb_thread.join();
+
             if (!ok) {
                 if (is_anthropic) {
-                    send_str(cli, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\""
+                    safe_send("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\""
                         + json_escape(gerr) + "\"}}\n\n");
                 } else {
-                    send_str(cli, "data: {\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}\n\ndata: [DONE]\n\n");
+                    safe_send("data: {\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}\n\ndata: [DONE]\n\n");
                 }
                 return;
             }
