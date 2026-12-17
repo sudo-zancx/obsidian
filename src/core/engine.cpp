@@ -269,7 +269,8 @@ bool ObsidianEngine::generate_multimodal(
     const SamplingParams& sp_in,
     const std::function<bool(int32_t, const std::string&)>& on_token,
     GenerateResult& out,
-    std::string& err)
+    std::string& err,
+    const std::atomic<bool>* cancel_flag)
 {
     struct ActiveGuard {
         std::atomic<int>& counter;
@@ -430,7 +431,20 @@ bool ObsidianEngine::generate_multimodal(
                 err,
                 tap_ptr,
                 visual_spans.empty() ? nullptr : visual_spans.data(),
-                static_cast<int>(visual_spans.size()))) {
+                static_cast<int>(visual_spans.size()),
+                cancel_flag)) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                // Clean abort without corrupting previously saved checkpoints if we can just reset live state
+                sl.handle->reset();
+                sl.cached_tokens.clear();
+                sl.cached_media.clear();
+                if (dflash2_.loaded()) dflash2_.reset();
+                if (dflash2_gpu_) backend_->reset_dflash2_gpu();
+                dflash2_slot_id_ = -1;
+                out.stop_reason = "cancelled";
+                sync_pool_metrics();
+                return false;
+            }
             return fail_and_recover();
         }
         if (tap_ptr && want_tail > 0) {

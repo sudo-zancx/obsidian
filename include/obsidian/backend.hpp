@@ -2,6 +2,7 @@
 
 #include "obsidian/model.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -92,7 +93,8 @@ public:
         std::string& err,
         const TapCapture* taps = nullptr,
         const VisualEmbedSpan* visual_spans = nullptr,
-        int n_visual_spans = 0) = 0;
+        int n_visual_spans = 0,
+        const std::atomic<bool>* cancel_flag = nullptr) = 0;
 
     // Speculative verification pass for `n_tokens` candidate tokens `[anchor, draft_0, ..., draft_{W-2}]`
     // starting at `pos0`.

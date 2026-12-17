@@ -706,7 +706,8 @@ public:
         std::string& err,
         const TapCapture* taps = nullptr,
         const VisualEmbedSpan* visual_spans = nullptr,
-        int n_visual_spans = 0) override
+        int n_visual_spans = 0,
+        const std::atomic<bool>* cancel_flag = nullptr) override
     {
         StepStats agg{};
         const int H = model_->config().n_embd;
@@ -717,6 +718,10 @@ public:
             ? static_cast<size_t>(taps->n_targets) * static_cast<size_t>(H)
             : 0;
         for (int i = 0; i < n_tokens; ++i) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                err = "request cancelled by client during prefill";
+                return false;
+            }
             const int abs_pos = pos0 + i;
             const float* vis_emb = nullptr;
             if (visual_spans && n_visual_spans > 0) {

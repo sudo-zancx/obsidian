@@ -1796,7 +1796,8 @@ public:
         std::string& err,
         const TapCapture* taps = nullptr,
         const VisualEmbedSpan* visual_spans = nullptr,
-        int n_visual_spans = 0) override
+        int n_visual_spans = 0,
+        const std::atomic<bool>* cancel_flag = nullptr) override
     {
         const auto t0 = Clock::now();
         auto& s = static_cast<MetalSession&>(handle);
@@ -1808,6 +1809,10 @@ public:
             : 0;
 
         for (int i = 0; i < n_tokens; i += kMaxBatch) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                err = "request cancelled by client during prefill";
+                return false;
+            }
             const int chunk = std::min(kMaxBatch, n_tokens - i);
             const bool is_last = (i + chunk >= n_tokens);
             std::vector<float> chunk_taps;

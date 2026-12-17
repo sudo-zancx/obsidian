@@ -655,7 +655,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.5.2\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.5.3\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
@@ -690,7 +690,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.2\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.3\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -949,18 +949,35 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 std::lock_guard<std::mutex> slk(sock_mu);
                 return send_str(cli, s);
             };
-            // Send immediate SSE comment + 2s keepalive heartbeats during prefill so clients (Hermes, httpx, proxies)
-            // never mark long-context prefills as "stale" or time out waiting for the first token!
+            // Send immediate SSE comment + 2s keepalive heartbeats + 200ms client-disconnect probe during prefill
+            // so clients (Hermes, httpx, proxies) never mark long prefills as stale AND cancelled requests abort <250ms!
             std::atomic<bool> prefill_active{true};
-            safe_send(": obsidian-prefill\n\n");
+            std::atomic<bool> client_disconnected{false};
+            if (!safe_send(": obsidian-prefill\n\n")) {
+                client_disconnected.store(true, std::memory_order_relaxed);
+            }
             std::thread hb_thread([&]() {
+                int ticks = 0;
                 while (prefill_active.load(std::memory_order_relaxed) &&
                        !g_shutdown_requested.load(std::memory_order_relaxed)) {
-                    for (int i = 0; i < 20 && prefill_active.load(std::memory_order_relaxed); ++i) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
                     if (!prefill_active.load(std::memory_order_relaxed)) break;
-                    if (!safe_send(": keepalive\n\n")) break;
+                    // Fast non-blocking peer-close detection so cancelled prefill releases GPU mutex in <250ms!
+#ifndef _WIN32
+                    char peek_b = 0;
+                    ssize_t pr = ::recv(cli, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        client_disconnected.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+#endif
+                    if (++ticks >= 10) {
+                        ticks = 0;
+                        if (!safe_send(": keepalive\n\n")) {
+                            client_disconnected.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
                 }
             });
             struct HbGuard {
@@ -1061,7 +1078,8 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
             const bool ok = engine.generate_multimodal(ids, visual_spans, sp, [&](int32_t, const std::string& piece) -> bool {
                 prefill_active.store(false, std::memory_order_relaxed);
-                if (g_shutdown_requested.load(std::memory_order_relaxed)) return false;
+                if (g_shutdown_requested.load(std::memory_order_relaxed) ||
+                    client_disconnected.load(std::memory_order_relaxed)) return false;
                 if (piece == "<think>") {
                     in_think = true;
                     ensure_block("thinking");
@@ -1140,7 +1158,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     }
                     return true;
                 }
-            }, res, gerr);
+            }, res, gerr, &client_disconnected);
 
             prefill_active.store(false, std::memory_order_relaxed);
             if (hb_thread.joinable()) hb_thread.join();

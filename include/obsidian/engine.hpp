@@ -109,7 +109,8 @@ public:
         const SamplingParams& sp,
         const std::function<bool(int32_t, const std::string&)>& on_token,
         GenerateResult& out,
-        std::string& err);
+        std::string& err,
+        const std::atomic<bool>* cancel_flag = nullptr);
 
     // Raw logits evaluation of a prompt (used for parity testing)
     bool eval_prompt_logits(
