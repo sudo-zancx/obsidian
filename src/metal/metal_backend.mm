@@ -28,7 +28,7 @@ inline double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-static constexpr int kMaxBatch = 32; // Batched prefill chunk & speculative verify window (W <= 8)
+static constexpr int kMaxBatch = 128; // Batched prefill chunk (128 tokens) & speculative verify window (W <= 8)
 
 // Parameter structs matching the Metal shaders byte-for-byte
 struct MoeParams {
@@ -109,6 +109,62 @@ struct GdnStepParams {
     uint64_t ssm_norm_off;
     uint32_t h_k;
     uint32_t h_v;
+    float    eps;
+};
+
+struct BatchedGdnConvParams {
+    uint64_t conv_w_off;
+    uint32_t T;
+    uint32_t channels;
+    uint32_t qk_heads;
+    float    eps;
+};
+
+struct BatchedGdnAbParams {
+    uint64_t alpha_w_off;
+    uint64_t beta_w_off;
+    uint64_t dt_off;
+    uint64_t ssm_a_off;
+    uint32_t T;
+    uint32_t n_embd;
+    uint32_t h_v;
+};
+
+struct BatchedGdnStepParams {
+    uint64_t ssm_norm_off;
+    uint32_t T;
+    uint32_t h_k;
+    uint32_t h_v;
+    float    eps;
+};
+
+struct BatchedNormRopeParams {
+    uint64_t norm_off;
+    uint32_t T;
+    uint32_t n_rows;
+    uint32_t head_dim;
+    uint32_t n_rot;
+    int32_t  pos0;
+    float    theta_base;
+    float    eps;
+    uint32_t src_stride;
+    uint32_t tok_src_stride;
+    uint32_t tok_dst_stride;
+    int32_t  min_pos_exclusive;
+};
+
+struct BatchedKvAppendParams {
+    int32_t  pos0;
+    uint32_t T;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+};
+
+struct BatchedIdxAppendParams {
+    uint64_t ikn_off;
+    int32_t  pos0;
+    uint32_t T;
+    float    theta_base;
     float    eps;
 };
 
@@ -578,7 +634,7 @@ struct MetalSession : public SessionHandle {
         ple_norm  = alloc_shared(dev, B * HCD * 4, "ple_norm");
 
         qkv       = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_conv_ch) * 4, "qkv");
-        h_gdn     = alloc_shared(dev, static_cast<uint64_t>(cfg.ssm_conv_ch) * 4, "h_gdn");
+        h_gdn     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_conv_ch) * 4, "h_gdn");
         z_gdn     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_value_dim) * 4, "z_gdn");
         y_gdn     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_value_dim) * 4, "y_gdn");
         gdn_gate  = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_v_heads) * 4, "gdn_gate");
@@ -872,10 +928,18 @@ public:
             if (!make_pso("gdn_conv_silu_l2",         pso_gdn_conv_))     return false;
             if (!make_pso("gdn_ab_gate",              pso_gdn_ab_))       return false;
             if (!make_pso("gdn_step_norm",            pso_gdn_step_))     return false;
+            if (!make_pso("gdn_conv_silu_l2_batched", pso_gdn_conv_b_))   return false;
+            if (!make_pso("gdn_conv_hist_update",     pso_gdn_hist_upd_)) return false;
+            if (!make_pso("gdn_ab_gate_batched",      pso_gdn_ab_b_))     return false;
+            if (!make_pso("gdn_step_norm_batched",    pso_gdn_step_b_))   return false;
             if (!make_pso("qsa_norm_rope",            pso_qsa_norm_rope_))return false;
             if (!make_pso("qsa_kv_append_fp16",       pso_kv_app_fp16_))  return false;
             if (!make_pso("qsa_kv_append_nvfp4",      pso_kv_app_nvfp4_)) return false;
             if (!make_pso("qsa_indexer_append",       pso_idx_append_))   return false;
+            if (!make_pso("qsa_norm_rope_batched",    pso_qsa_norm_rope_b_)) return false;
+            if (!make_pso("qsa_kv_append_fp16_batched",  pso_kv_app_fp16_b_))  return false;
+            if (!make_pso("qsa_kv_append_nvfp4_batched", pso_kv_app_nvfp4_b_)) return false;
+            if (!make_pso("qsa_indexer_append_batched",  pso_idx_append_b_))   return false;
             if (!make_pso("qsa_indexer_score",        pso_idx_score_))    return false;
             if (!make_pso("qsa_indexer_select_topk",  pso_idx_select_))   return false;
             if (!make_pso("qsa_decode_attn_gqa",      pso_qsa_attn_))     return false;
@@ -912,6 +976,8 @@ public:
             if (!make_pso("moe_build_expert_buckets",     pso_moe_buckets_))  return false;
             if (!make_pso("nvfp4_moe_grouped_gu_mma",     pso_moe_grp_gu_))   return false;
             if (!make_pso("nvfp4_moe_grouped_down_mma",   pso_moe_grp_down_)) return false;
+            if (!make_pso("nvfp4_moe_grouped_gu_hwmma",   pso_moe_grp_gu_hw_))   return false;
+            if (!make_pso("nvfp4_moe_grouped_down_hwmma", pso_moe_grp_down_hw_)) return false;
             if (!make_pso("moe_combine_batched",          pso_moe_combine_))  return false;
             if (!make_pso("copy_tap_rows_batched",        pso_tap_copy_b_))   return false;
 
@@ -1334,40 +1400,68 @@ public:
                     enc_gemm_i8(buf_dense_i8_, lw.attn_gate, s.mixed, 0, s.z_gdn, 0, T);
                     prof_flush(t_gdn_proj);
 
-                    GdnConvParams cp{lw.ssm_conv1d.section_off, uint32_t(cfg.ssm_conv_ch), uint32_t(2 * cfg.ssm_k_heads), cfg.rms_eps};
-                    GdnAbParams abp{lw.ssm_alpha.section_off, lw.ssm_beta.section_off, lw.ssm_dt_bias.section_off, lw.ssm_a.section_off, H, uint32_t(cfg.ssm_v_heads)};
-                    GdnStepParams sp{lw.ssm_norm.section_off, uint32_t(cfg.ssm_k_heads), uint32_t(cfg.ssm_v_heads), cfg.rms_eps};
+                    if (T == 1) {
+                        GdnConvParams cp{lw.ssm_conv1d.section_off, uint32_t(cfg.ssm_conv_ch), uint32_t(2 * cfg.ssm_k_heads), cfg.rms_eps};
+                        GdnAbParams abp{lw.ssm_alpha.section_off, lw.ssm_beta.section_off, lw.ssm_dt_bias.section_off, lw.ssm_a.section_off, H, uint32_t(cfg.ssm_v_heads)};
+                        GdnStepParams sp{lw.ssm_norm.section_off, uint32_t(cfg.ssm_k_heads), uint32_t(cfg.ssm_v_heads), cfg.rms_eps};
 
-                    // Lightweight recurrent state step per token t = 0..T-1
-                    for (int t = 0; t < T; ++t) {
-                        const uint64_t off_h   = static_cast<uint64_t>(t) * H * 4;
-                        const uint64_t off_c   = static_cast<uint64_t>(t) * cfg.ssm_conv_ch * 4;
-                        const uint64_t off_v   = static_cast<uint64_t>(t) * cfg.ssm_value_dim * 4;
-                        const uint64_t off_hv  = static_cast<uint64_t>(t) * cfg.ssm_v_heads * 4;
-
-                        [enc setBuffer:s.gdn_conv[gi] offset:0     atIndex:0];
-                        [enc setBuffer:s.qkv          offset:off_c atIndex:1];
-                        [enc setBuffer:buf_dense_     offset:0     atIndex:2];
-                        [enc setBuffer:s.h_gdn        offset:0     atIndex:3];
+                        [enc setBuffer:s.gdn_conv[gi] offset:0 atIndex:0];
+                        [enc setBuffer:s.qkv          offset:0 atIndex:1];
+                        [enc setBuffer:buf_dense_     offset:0 atIndex:2];
+                        [enc setBuffer:s.h_gdn        offset:0 atIndex:3];
                         [enc setBytes:&cp length:sizeof(cp) atIndex:4];
                         dispatch(pso_gdn_conv_, MTLSizeMake(cfg.ssm_conv_ch / 128, 1, 1), MTLSizeMake(128, 1, 1));
 
-                        [enc setBuffer:s.mixed    offset:off_h  atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                        [enc setBuffer:s.gdn_gate offset:off_hv atIndex:2];
-                        [enc setBuffer:s.gdn_beta offset:off_hv atIndex:3];
+                        [enc setBuffer:s.mixed    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.gdn_gate offset:0 atIndex:2];
+                        [enc setBuffer:s.gdn_beta offset:0 atIndex:3];
                         [enc setBytes:&abp length:sizeof(abp) atIndex:4];
                         dispatch(pso_gdn_ab_, MTLSizeMake((2 * cfg.ssm_v_heads + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
 
-                        [enc setBuffer:s.gdn_state[gi] offset:0      atIndex:0];
-                        [enc setBuffer:s.h_gdn         offset:0      atIndex:1];
-                        [enc setBuffer:s.gdn_gate      offset:off_hv atIndex:2];
-                        [enc setBuffer:s.gdn_beta      offset:off_hv atIndex:3];
-                        [enc setBuffer:s.z_gdn         offset:off_v  atIndex:4];
-                        [enc setBuffer:buf_dense_      offset:0      atIndex:5];
-                        [enc setBuffer:s.y_gdn         offset:off_v  atIndex:6];
+                        [enc setBuffer:s.gdn_state[gi] offset:0 atIndex:0];
+                        [enc setBuffer:s.h_gdn         offset:0 atIndex:1];
+                        [enc setBuffer:s.gdn_gate      offset:0 atIndex:2];
+                        [enc setBuffer:s.gdn_beta      offset:0 atIndex:3];
+                        [enc setBuffer:s.z_gdn         offset:0 atIndex:4];
+                        [enc setBuffer:buf_dense_      offset:0 atIndex:5];
+                        [enc setBuffer:s.y_gdn         offset:0 atIndex:6];
                         [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                         dispatch(pso_gdn_step_, MTLSizeMake(cfg.ssm_v_heads, 1, 1), MTLSizeMake(128, 4, 1));
+                    } else {
+                        // Fused batched GDN (v0.6.0): 4 dispatches total + register-resident T-step state update!
+                        BatchedGdnConvParams bcp{lw.ssm_conv1d.section_off, uint32_t(T), uint32_t(cfg.ssm_conv_ch), uint32_t(2 * cfg.ssm_k_heads), cfg.rms_eps};
+                        BatchedGdnAbParams babp{lw.ssm_alpha.section_off, lw.ssm_beta.section_off, lw.ssm_dt_bias.section_off, lw.ssm_a.section_off, uint32_t(T), H, uint32_t(cfg.ssm_v_heads)};
+                        BatchedGdnStepParams bsp{lw.ssm_norm.section_off, uint32_t(T), uint32_t(cfg.ssm_k_heads), uint32_t(cfg.ssm_v_heads), cfg.rms_eps};
+
+                        [enc setBuffer:s.gdn_conv[gi] offset:0 atIndex:0];
+                        [enc setBuffer:s.qkv          offset:0 atIndex:1];
+                        [enc setBuffer:buf_dense_     offset:0 atIndex:2];
+                        [enc setBuffer:s.h_gdn        offset:0 atIndex:3];
+                        [enc setBytes:&bcp length:sizeof(bcp) atIndex:4];
+                        dispatch(pso_gdn_conv_b_, MTLSizeMake(cfg.ssm_conv_ch / 128, T, 1), MTLSizeMake(128, 1, 1));
+
+                        [enc setBuffer:s.gdn_conv[gi] offset:0 atIndex:0];
+                        [enc setBuffer:s.qkv          offset:0 atIndex:1];
+                        [enc setBytes:&bcp length:sizeof(bcp) atIndex:2];
+                        dispatch(pso_gdn_hist_upd_, MTLSizeMake(cfg.ssm_conv_ch / 256, 1, 1), MTLSizeMake(256, 1, 1));
+
+                        [enc setBuffer:s.mixed    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.gdn_gate offset:0 atIndex:2];
+                        [enc setBuffer:s.gdn_beta offset:0 atIndex:3];
+                        [enc setBytes:&babp length:sizeof(babp) atIndex:4];
+                        dispatch(pso_gdn_ab_b_, MTLSizeMake((2 * cfg.ssm_v_heads + 3) / 4, T, 1), MTLSizeMake(128, 1, 1));
+
+                        [enc setBuffer:s.gdn_state[gi] offset:0 atIndex:0];
+                        [enc setBuffer:s.h_gdn         offset:0 atIndex:1];
+                        [enc setBuffer:s.gdn_gate      offset:0 atIndex:2];
+                        [enc setBuffer:s.gdn_beta      offset:0 atIndex:3];
+                        [enc setBuffer:s.z_gdn         offset:0 atIndex:4];
+                        [enc setBuffer:buf_dense_      offset:0 atIndex:5];
+                        [enc setBuffer:s.y_gdn         offset:0 atIndex:6];
+                        [enc setBytes:&bsp length:sizeof(bsp) atIndex:7];
+                        dispatch(pso_gdn_step_b_, MTLSizeMake(cfg.ssm_v_heads, 1, 1), MTLSizeMake(128, 4, 1));
                     }
 
                     if (save_replay_inputs) {
@@ -1488,65 +1582,69 @@ public:
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         dispatch(pso_qsa_attn_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
                     } else {
-                        // 32-Core Parallel Batched QSA Prefill (all T tokens score, select & attend in parallel!)
+                        // Fully batched QSA Norm+RoPE, KV append & indexer append (v0.6.0: 5 dispatches vs 5*T!)
                         const bool need_indexer = (pos0 + T > cfg.idx_top_k);
                         if (need_indexer) {
                             enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, 0, s.idx_q, 0, T);
                         }
-                        for (int t = 0; t < T; ++t) {
-                            const int cur_p = pos0 + t;
-                            const uint64_t off_kv  = static_cast<uint64_t>(t) * cfg.n_kv_heads * cfg.head_dim * 4;
-                            const uint64_t off_qf  = static_cast<uint64_t>(t) * cfg.n_heads * 2 * cfg.head_dim * 4;
-                            const uint64_t off_qc  = static_cast<uint64_t>(t) * cfg.n_heads * cfg.head_dim * 4;
-                            const uint64_t off_idx = static_cast<uint64_t>(t) * cfg.idx_dim * 4;
 
-                            NormRopeParams krp{lw.attn_k_norm.section_off, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
-                                               uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.head_dim)};
-                            [enc setBuffer:s.k_cur    offset:off_kv atIndex:0];
-                            [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                            [enc setBuffer:s.k_cur    offset:off_kv atIndex:2];
-                            [enc setBytes:&krp length:sizeof(krp) atIndex:3];
-                            dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_kv_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                        BatchedNormRopeParams bkrp{
+                            lw.attn_k_norm.section_off, uint32_t(T), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
+                            uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
+                            uint32_t(cfg.head_dim), uint32_t(cfg.n_kv_heads * cfg.head_dim),
+                            uint32_t(cfg.n_kv_heads * cfg.head_dim), 0
+                        };
+                        [enc setBuffer:s.k_cur    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.k_cur    offset:0 atIndex:2];
+                        [enc setBytes:&bkrp length:sizeof(bkrp) atIndex:3];
+                        dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.n_kv_heads, T, 1), MTLSizeMake(256, 1, 1));
 
-                            KvAppendParams kap{cur_p, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
-                            [enc setBuffer:s.k_cur   offset:off_kv atIndex:0];
-                            [enc setBuffer:s.v_cur   offset:off_kv atIndex:1];
-                            [enc setBuffer:qs.k_pool offset:0      atIndex:2];
-                            [enc setBuffer:qs.v_pool offset:0      atIndex:3];
-                            [enc setBytes:&kap length:sizeof(kap) atIndex:4];
-                            if (qs.kv_fmt == KvFormat::FP16) {
-                                dispatch(pso_kv_app_fp16_, MTLSizeMake(1, cfg.n_kv_heads, 1), MTLSizeMake(256, 1, 1));
-                            } else {
-                                dispatch(pso_kv_app_nvfp4_, MTLSizeMake(cfg.n_kv_heads, 2, 1), MTLSizeMake(256, 1, 1));
-                            }
+                        BatchedKvAppendParams bkap{pos0, uint32_t(T), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
+                        [enc setBuffer:s.k_cur   offset:0 atIndex:0];
+                        [enc setBuffer:s.v_cur   offset:0 atIndex:1];
+                        [enc setBuffer:qs.k_pool offset:0 atIndex:2];
+                        [enc setBuffer:qs.v_pool offset:0 atIndex:3];
+                        [enc setBytes:&bkap length:sizeof(bkap) atIndex:4];
+                        if (qs.kv_fmt == KvFormat::FP16) {
+                            dispatch(pso_kv_app_fp16_b_, MTLSizeMake(1, cfg.n_kv_heads, T), MTLSizeMake(256, 1, 1));
+                        } else {
+                            dispatch(pso_kv_app_nvfp4_b_, MTLSizeMake(cfg.n_kv_heads, 2, T), MTLSizeMake(256, 1, 1));
+                        }
 
-                            IdxAppendParams iap{lw.idx_k_norm.section_off, cur_p, cfg.rope_theta, cfg.rms_eps};
-                            [enc setBuffer:s.idx_raw    offset:off_idx atIndex:0];
-                            [enc setBuffer:buf_dense_   offset:0       atIndex:1];
-                            [enc setBuffer:qs.idx_tail  offset:0       atIndex:2];
-                            [enc setBuffer:qs.idx_dead  offset:0       atIndex:3];
-                            [enc setBuffer:qs.idx_pooled offset:0      atIndex:4];
-                            [enc setBytes:&iap length:sizeof(iap) atIndex:5];
-                            dispatch(pso_idx_append_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
+                        BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(T), cfg.rope_theta, cfg.rms_eps};
+                        [enc setBuffer:s.idx_raw    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_   offset:0 atIndex:1];
+                        [enc setBuffer:qs.idx_tail  offset:0 atIndex:2];
+                        [enc setBuffer:qs.idx_dead  offset:0 atIndex:3];
+                        [enc setBuffer:qs.idx_pooled offset:0 atIndex:4];
+                        [enc setBytes:&biap length:sizeof(biap) atIndex:5];
+                        dispatch(pso_idx_append_b_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
 
-                            NormRopeParams qrp{lw.attn_q_norm.section_off, uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
-                                               uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(2 * cfg.head_dim)};
-                            [enc setBuffer:s.q_full   offset:off_qf atIndex:0];
-                            [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                            [enc setBuffer:s.q_cur    offset:off_qc atIndex:2];
-                            [enc setBytes:&qrp length:sizeof(qrp) atIndex:3];
-                            dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                        BatchedNormRopeParams bqrp{
+                            lw.attn_q_norm.section_off, uint32_t(T), uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
+                            uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
+                            uint32_t(2 * cfg.head_dim), uint32_t(cfg.n_heads * 2 * cfg.head_dim),
+                            uint32_t(cfg.n_heads * cfg.head_dim), 0
+                        };
+                        [enc setBuffer:s.q_full   offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.q_cur    offset:0 atIndex:2];
+                        [enc setBytes:&bqrp length:sizeof(bqrp) atIndex:3];
+                        dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.n_heads, T, 1), MTLSizeMake(256, 1, 1));
 
-                            if (need_indexer && (cur_p + 1 > cfg.idx_top_k)) {
-                                const uint64_t off_iq = static_cast<uint64_t>(t) * cfg.idx_heads * cfg.idx_dim * 4;
-                                NormRopeParams iqrp{lw.idx_q_norm.section_off, uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
-                                                    uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.idx_dim)};
-                                [enc setBuffer:s.idx_q    offset:off_iq atIndex:0];
-                                [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                                [enc setBuffer:s.idx_q    offset:off_iq atIndex:2];
-                                [enc setBytes:&iqrp length:sizeof(iqrp) atIndex:3];
-                                dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.idx_heads, 1, 1), MTLSizeMake(128, 1, 1));
-                            }
+                        if (need_indexer) {
+                            BatchedNormRopeParams biqrp{
+                                lw.idx_q_norm.section_off, uint32_t(T), uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
+                                uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
+                                uint32_t(cfg.idx_dim), uint32_t(cfg.idx_heads * cfg.idx_dim),
+                                uint32_t(cfg.idx_heads * cfg.idx_dim), cfg.idx_top_k
+                            };
+                            [enc setBuffer:s.idx_q    offset:0 atIndex:0];
+                            [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                            [enc setBuffer:s.idx_q    offset:0 atIndex:2];
+                            [enc setBytes:&biqrp length:sizeof(biqrp) atIndex:3];
+                            dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.idx_heads, T, 1), MTLSizeMake(128, 1, 1));
                         }
 
                         if (need_indexer) {
@@ -1698,7 +1796,11 @@ public:
                     [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
                     [enc setBuffer:s.ff_act          offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    dispatch(pso_moe_grp_gu_, MTLSizeMake(cfg.moe_ff / 4, max_active, 1), MTLSizeMake(128, 1, 1));
+                    if (T >= 16) {
+                        dispatch(pso_moe_grp_gu_hw_, MTLSizeMake((cfg.moe_ff + 31) / 32, max_active, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        dispatch(pso_moe_grp_gu_, MTLSizeMake(cfg.moe_ff / 4, max_active, 1), MTLSizeMake(128, 1, 1));
+                    }
 
                     [enc setBuffer:buf_experts_      offset:0 atIndex:0];
                     [enc setBuffer:s.ff_act          offset:0 atIndex:1];
@@ -1709,7 +1811,11 @@ public:
                     [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
                     [enc setBuffer:s.exp_parts_b     offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    dispatch(pso_moe_grp_down_, MTLSizeMake(H / 4, max_active, 1), MTLSizeMake(128, 1, 1));
+                    if (T >= 16) {
+                        dispatch(pso_moe_grp_down_hw_, MTLSizeMake((H + 31) / 32, max_active, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        dispatch(pso_moe_grp_down_, MTLSizeMake(H / 4, max_active, 1), MTLSizeMake(128, 1, 1));
+                    }
 
                     [enc setBuffer:s.exp_parts_b offset:0 atIndex:0];
                     [enc setBuffer:s.top_w       offset:0 atIndex:1];
@@ -1928,26 +2034,23 @@ public:
                 return true;
             }
 
-            // 5. Partial acceptance (out_accepted < W): restore snapshot and replay ONLY lightweight
-            //    recurrent state updates for tokens [0 .. out_accepted - 1] (zero GEMMs, ~0.06 ms!)
-            restore_snapshot();
-
-            // Replay PLE history shift on CPU Unified Memory (72 KiB, exact)
-            const uint32_t HCD = static_cast<uint32_t>(cfg.hc * cfg.n_embd);
-            float* ph = static_cast<float*>(s.ple_hist.contents);
-            const float* pn = static_cast<const float*>(s.replay_ple_norm.contents);
-            for (int t = 0; t < out_accepted; ++t) {
-                const float* pnt = pn + static_cast<size_t>(t) * HCD;
-                for (uint32_t c = 0; c < HCD; ++c) {
-                    float* col = ph + static_cast<size_t>(c) * PleConsts::kHistory;
-                    for (int r = 0; r + 1 < PleConsts::kHistory; ++r) col[r] = col[r + 1];
-                    col[PleConsts::kHistory - 1] = pnt[c];
-                }
-            }
-
-            // Replay GDN & QSA indexer states on GPU in one tiny command buffer
+            // 5. Partial acceptance (out_accepted < W): fuse snapshot restore + batched GDN/QSA replay
+            //    into ONE single Metal command buffer (zero extra CPU-GPU sync stall!).
             id<MTLCommandBuffer> cb = [queue_ commandBuffer];
             if (!cb) { err = "Metal replay commandBuffer creation failed"; return false; }
+            {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                for (int i = 0; i < n_gdn; ++i) {
+                    [blit copyFromBuffer:s.snap_gdn_state[i] sourceOffset:0 toBuffer:s.gdn_state[i] destinationOffset:0 size:s.gdn_state[i].length];
+                    [blit copyFromBuffer:s.snap_gdn_conv[i]  sourceOffset:0 toBuffer:s.gdn_conv[i]  destinationOffset:0 size:s.gdn_conv[i].length];
+                }
+                for (int i = 0; i < n_qsa; ++i) {
+                    [blit copyFromBuffer:s.snap_qsa_tail[i] sourceOffset:0 toBuffer:s.qsa[i].idx_tail destinationOffset:0 size:s.qsa[i].idx_tail.length];
+                    [blit copyFromBuffer:s.snap_qsa_dead[i] sourceOffset:0 toBuffer:s.qsa[i].idx_dead destinationOffset:0 size:s.qsa[i].idx_dead.length];
+                }
+                [blit endEncoding];
+            }
+
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (!enc) { err = "Metal replay computeCommandEncoder creation failed"; return false; }
             auto dispatch = [&](id<MTLComputePipelineState> pso, MTLSize tg_cnt, MTLSize tg_sz) {
@@ -1959,48 +2062,60 @@ public:
                 const LayerWeights& lw = model_->layer(l);
                 if (!lw.is_qsa) {
                     const int gi = cfg.gdn_ordinal(l);
-                    GdnConvParams cp{lw.ssm_conv1d.section_off, uint32_t(cfg.ssm_conv_ch), uint32_t(2 * cfg.ssm_k_heads), cfg.rms_eps};
-                    GdnStepParams sp{lw.ssm_norm.section_off, uint32_t(cfg.ssm_k_heads), uint32_t(cfg.ssm_v_heads), cfg.rms_eps};
-                    for (int t = 0; t < out_accepted; ++t) {
-                        const uint64_t off_c  = static_cast<uint64_t>(t) * cfg.ssm_conv_ch * 4;
-                        const uint64_t off_v  = static_cast<uint64_t>(t) * cfg.ssm_value_dim * 4;
-                        const uint64_t off_hv = static_cast<uint64_t>(t) * cfg.ssm_v_heads * 4;
+                    BatchedGdnConvParams bcp{lw.ssm_conv1d.section_off, uint32_t(out_accepted), uint32_t(cfg.ssm_conv_ch), uint32_t(2 * cfg.ssm_k_heads), cfg.rms_eps};
+                    BatchedGdnStepParams bsp{lw.ssm_norm.section_off, uint32_t(out_accepted), uint32_t(cfg.ssm_k_heads), uint32_t(cfg.ssm_v_heads), cfg.rms_eps};
 
-                        [enc setBuffer:s.gdn_conv[gi]   offset:0     atIndex:0];
-                        [enc setBuffer:s.replay_qkv[gi] offset:off_c atIndex:1];
-                        [enc setBuffer:buf_dense_       offset:0     atIndex:2];
-                        [enc setBuffer:s.h_gdn          offset:0     atIndex:3];
-                        [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-                        dispatch(pso_gdn_conv_, MTLSizeMake(cfg.ssm_conv_ch / 128, 1, 1), MTLSizeMake(128, 1, 1));
+                    [enc setBuffer:s.gdn_conv[gi]   offset:0 atIndex:0];
+                    [enc setBuffer:s.replay_qkv[gi] offset:0 atIndex:1];
+                    [enc setBuffer:buf_dense_       offset:0 atIndex:2];
+                    [enc setBuffer:s.h_gdn          offset:0 atIndex:3];
+                    [enc setBytes:&bcp length:sizeof(bcp) atIndex:4];
+                    dispatch(pso_gdn_conv_b_, MTLSizeMake(cfg.ssm_conv_ch / 128, out_accepted, 1), MTLSizeMake(128, 1, 1));
 
-                        [enc setBuffer:s.gdn_state[gi]       offset:0      atIndex:0];
-                        [enc setBuffer:s.h_gdn               offset:0      atIndex:1];
-                        [enc setBuffer:s.replay_gdn_gate[gi] offset:off_hv atIndex:2];
-                        [enc setBuffer:s.replay_gdn_beta[gi] offset:off_hv atIndex:3];
-                        [enc setBuffer:s.replay_z_gdn[gi]    offset:off_v  atIndex:4];
-                        [enc setBuffer:buf_dense_            offset:0      atIndex:5];
-                        [enc setBuffer:s.y_gdn               offset:0      atIndex:6];
-                        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
-                        dispatch(pso_gdn_step_, MTLSizeMake(cfg.ssm_v_heads, 1, 1), MTLSizeMake(128, 4, 1));
-                    }
+                    [enc setBuffer:s.gdn_conv[gi]   offset:0 atIndex:0];
+                    [enc setBuffer:s.replay_qkv[gi] offset:0 atIndex:1];
+                    [enc setBytes:&bcp length:sizeof(bcp) atIndex:2];
+                    dispatch(pso_gdn_hist_upd_, MTLSizeMake(cfg.ssm_conv_ch / 256, 1, 1), MTLSizeMake(256, 1, 1));
+
+                    [enc setBuffer:s.gdn_state[gi]       offset:0 atIndex:0];
+                    [enc setBuffer:s.h_gdn               offset:0 atIndex:1];
+                    [enc setBuffer:s.replay_gdn_gate[gi] offset:0 atIndex:2];
+                    [enc setBuffer:s.replay_gdn_beta[gi] offset:0 atIndex:3];
+                    [enc setBuffer:s.replay_z_gdn[gi]    offset:0 atIndex:4];
+                    [enc setBuffer:buf_dense_            offset:0 atIndex:5];
+                    [enc setBuffer:s.y_gdn               offset:0 atIndex:6];
+                    [enc setBytes:&bsp length:sizeof(bsp) atIndex:7];
+                    dispatch(pso_gdn_step_b_, MTLSizeMake(cfg.ssm_v_heads, 1, 1), MTLSizeMake(128, 4, 1));
                 } else {
                     const int qi = cfg.qsa_ordinal(l);
                     MetalQsaState& qs = s.qsa[qi];
-                    for (int t = 0; t < out_accepted; ++t) {
-                        const uint64_t off_idx = static_cast<uint64_t>(t) * cfg.idx_dim * 4;
-                        IdxAppendParams iap{lw.idx_k_norm.section_off, pos0 + t, cfg.rope_theta, cfg.rms_eps};
-                        [enc setBuffer:s.replay_idx_raw[qi] offset:off_idx atIndex:0];
-                        [enc setBuffer:buf_dense_           offset:0       atIndex:1];
-                        [enc setBuffer:qs.idx_tail          offset:0       atIndex:2];
-                        [enc setBuffer:qs.idx_dead          offset:0       atIndex:3];
-                        [enc setBuffer:qs.idx_pooled        offset:0       atIndex:4];
-                        [enc setBytes:&iap length:sizeof(iap) atIndex:5];
-                        dispatch(pso_idx_append_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
-                    }
+                    BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(out_accepted), cfg.rope_theta, cfg.rms_eps};
+                    [enc setBuffer:s.replay_idx_raw[qi] offset:0 atIndex:0];
+                    [enc setBuffer:buf_dense_           offset:0 atIndex:1];
+                    [enc setBuffer:qs.idx_tail          offset:0 atIndex:2];
+                    [enc setBuffer:qs.idx_dead          offset:0 atIndex:3];
+                    [enc setBuffer:qs.idx_pooled        offset:0 atIndex:4];
+                    [enc setBytes:&biap length:sizeof(biap) atIndex:5];
+                    dispatch(pso_idx_append_b_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
                 }
             }
             [enc endEncoding];
             [cb commit];
+
+            // Overlap 72 KiB PLE history restore + CPU replay while GPU executes the replay command buffer!
+            const uint32_t HCD = static_cast<uint32_t>(cfg.hc * cfg.n_embd);
+            float* ph = static_cast<float*>(s.ple_hist.contents);
+            std::memcpy(ph, s.snap_ple_hist.contents, s.ple_hist.length);
+            const float* pn = static_cast<const float*>(s.replay_ple_norm.contents);
+            for (int t = 0; t < out_accepted; ++t) {
+                const float* pnt = pn + static_cast<size_t>(t) * HCD;
+                for (uint32_t c = 0; c < HCD; ++c) {
+                    float* col = ph + static_cast<size_t>(c) * PleConsts::kHistory;
+                    for (int r = 0; r + 1 < PleConsts::kHistory; ++r) col[r] = col[r + 1];
+                    col[PleConsts::kHistory - 1] = pnt[c];
+                }
+            }
+
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusError) {
                 restore_snapshot();
@@ -2652,10 +2767,18 @@ private:
     id<MTLComputePipelineState> pso_gdn_conv_ = nil;
     id<MTLComputePipelineState> pso_gdn_ab_ = nil;
     id<MTLComputePipelineState> pso_gdn_step_ = nil;
+    id<MTLComputePipelineState> pso_gdn_conv_b_ = nil;
+    id<MTLComputePipelineState> pso_gdn_hist_upd_ = nil;
+    id<MTLComputePipelineState> pso_gdn_ab_b_ = nil;
+    id<MTLComputePipelineState> pso_gdn_step_b_ = nil;
     id<MTLComputePipelineState> pso_qsa_norm_rope_ = nil;
     id<MTLComputePipelineState> pso_kv_app_fp16_ = nil;
     id<MTLComputePipelineState> pso_kv_app_nvfp4_ = nil;
     id<MTLComputePipelineState> pso_idx_append_ = nil;
+    id<MTLComputePipelineState> pso_qsa_norm_rope_b_ = nil;
+    id<MTLComputePipelineState> pso_kv_app_fp16_b_ = nil;
+    id<MTLComputePipelineState> pso_kv_app_nvfp4_b_ = nil;
+    id<MTLComputePipelineState> pso_idx_append_b_ = nil;
     id<MTLComputePipelineState> pso_idx_score_ = nil;
     id<MTLComputePipelineState> pso_idx_select_ = nil;
     id<MTLComputePipelineState> pso_qsa_attn_ = nil;
@@ -2700,6 +2823,8 @@ private:
     id<MTLComputePipelineState> pso_moe_buckets_ = nil;
     id<MTLComputePipelineState> pso_moe_grp_gu_ = nil;
     id<MTLComputePipelineState> pso_moe_grp_down_ = nil;
+    id<MTLComputePipelineState> pso_moe_grp_gu_hw_ = nil;
+    id<MTLComputePipelineState> pso_moe_grp_down_hw_ = nil;
     id<MTLComputePipelineState> pso_moe_combine_ = nil;
     id<MTLComputePipelineState> pso_tap_copy_b_ = nil;
 

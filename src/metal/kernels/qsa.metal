@@ -212,6 +212,224 @@ kernel void qsa_indexer_append(
     else idx_pooled[uint64_t(b + 1) * 128u + d] = idx_dead[d];
 }
 
+// ============================================================================
+// Batched QSA Norm+RoPE, KV Append & Indexer Append Kernels (Obsidian v0.6.0)
+// Eliminates O(T) serial per-token kernel dispatches across all 10 QSA layers!
+// ============================================================================
+
+struct BatchedNormRopeParams {
+    uint64_t norm_off;
+    uint32_t T;
+    uint32_t n_rows;
+    uint32_t head_dim; // 256 or 128
+    uint32_t n_rot;    // 64
+    int32_t  pos0;
+    float    theta_base;
+    float    eps;
+    uint32_t src_stride;     // per-row stride in floats
+    uint32_t tok_src_stride; // per-token stride in src (floats)
+    uint32_t tok_dst_stride; // per-token stride in dst (floats)
+    int32_t  min_pos_exclusive; // skip tokens with (pos0 + t + 1) <= min_pos_exclusive (0 = run all)
+};
+
+// Dispatch: grid = (n_rows, T, 1), threadgroup = (head_dim, 1, 1) [256 or 128]
+kernel void qsa_norm_rope_batched(
+    device const float*             src        [[buffer(0)]],
+    device const uchar*             dense_base [[buffer(1)]],
+    device float*                   dst        [[buffer(2)]],
+    constant BatchedNormRopeParams& p          [[buffer(3)]],
+    uint2                           tgid       [[threadgroup_position_in_grid]],
+    uint                            tid        [[thread_index_in_threadgroup]],
+    uint                            lane       [[thread_index_in_simdgroup]],
+    uint                            sg         [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.x;
+    const uint t   = tgid.y;
+    if (row >= p.n_rows || t >= p.T) return;
+    const int cur_p = p.pos0 + int(t);
+    if (p.min_pos_exclusive > 0 && (cur_p + 1) <= p.min_pos_exclusive) return;
+
+    threadgroup float buf[256];
+    threadgroup float partials[8];
+
+    const uint d = tid;
+    const uint64_t src_off = uint64_t(t) * p.tok_src_stride + uint64_t(row) * p.src_stride;
+    const uint64_t dst_off = uint64_t(t) * p.tok_dst_stride + uint64_t(row) * p.head_dim;
+
+    float x = (d < p.head_dim) ? src[src_off + d] : 0.0f;
+    float ss = simd_sum(x * x);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (lane < (p.head_dim + 31u) / 32u) ? partials[lane] : 0.0f;
+    tot = simd_sum(tot);
+    const float scale = rsqrt(tot / float(p.head_dim) + p.eps);
+
+    device const float* gamma = (device const float*)(dense_base + p.norm_off);
+    if (d < p.head_dim) buf[d] = x * scale * gamma[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (d < p.head_dim) {
+        float y = buf[d];
+        const uint half_rot = p.n_rot >> 1;
+        if (d < p.n_rot) {
+            const uint pair = d % half_rot;
+            const float theta_scale = pow(p.theta_base, -2.0f / float(p.n_rot));
+            const float ang = float(cur_p) * pow(theta_scale, float(pair));
+            const float c = cos(ang);
+            const float s = sin(ang);
+            const float a = buf[pair];
+            const float b = buf[pair + half_rot];
+            y = (d < half_rot) ? (a * c - b * s) : (a * s + b * c);
+        }
+        dst[dst_off + d] = y;
+    }
+}
+
+struct BatchedKvAppendParams {
+    int32_t  pos0;
+    uint32_t T;
+    uint32_t n_kv_heads; // 2
+    uint32_t head_dim;   // 256
+};
+
+// Dispatch: grid = (1, n_kv_heads, T), threadgroup = (256, 1, 1)
+kernel void qsa_kv_append_fp16_batched(
+    device const float*             k_cur  [[buffer(0)]],
+    device const float*             v_cur  [[buffer(1)]],
+    device half*                    k_pool [[buffer(2)]],
+    device half*                    v_pool [[buffer(3)]],
+    constant BatchedKvAppendParams& p      [[buffer(4)]],
+    uint3                           gid    [[thread_position_in_grid]])
+{
+    const uint d = gid.x;
+    const uint h = gid.y;
+    const uint t = gid.z;
+    if (d >= p.head_dim || h >= p.n_kv_heads || t >= p.T) return;
+    const uint64_t src_i = (uint64_t(t) * p.n_kv_heads + h) * p.head_dim + d;
+    const uint64_t dst_i = (uint64_t(p.pos0 + int(t)) * p.n_kv_heads + h) * p.head_dim + d;
+    k_pool[dst_i] = half(k_cur[src_i]);
+    v_pool[dst_i] = half(v_cur[src_i]);
+}
+
+// Dispatch: grid = (n_kv_heads, 2, T), threadgroup = (256, 1, 1)
+kernel void qsa_kv_append_nvfp4_batched(
+    device const float*             k_cur  [[buffer(0)]],
+    device const float*             v_cur  [[buffer(1)]],
+    device uchar*                   k_pool [[buffer(2)]],
+    device uchar*                   v_pool [[buffer(3)]],
+    constant BatchedKvAppendParams& p      [[buffer(4)]],
+    uint3                           tgid   [[threadgroup_position_in_grid]],
+    uint                            tid    [[thread_index_in_threadgroup]])
+{
+    threadgroup float tg[256];
+    const uint h = tgid.x;
+    const bool is_v = (tgid.y == 1u);
+    const uint t = tgid.z;
+    if (h >= p.n_kv_heads || t >= p.T) return;
+
+    device const float* src = (is_v ? v_cur : k_cur) + (uint64_t(t) * p.n_kv_heads + h) * 256u;
+    tg[tid] = src[tid];
+    tg_fwht256(tg, tid);
+
+    if (tid < 16u) {
+        const uint blk_i = tid >> 2;
+        const uint sub_i = tid & 3u;
+        const uint base  = tid * 16u;
+        float amax = 0.0f;
+        for (uint j = 0u; j < 16u; ++j) amax = max(amax, fabs(tg[base + j]));
+        const uint8_t sc = find_ue4m3_scale(amax);
+        const float real_s = 2.0f * ue4m3_half_to_f32(sc);
+        const float inv_s = (real_s > 0.0f) ? (1.0f / real_s) : 0.0f;
+
+        const uint64_t row = uint64_t(p.pos0 + int(t)) * p.n_kv_heads + h;
+        device BlockNvfp4* blk = (device BlockNvfp4*)((is_v ? v_pool : k_pool) + row * 144u + blk_i * 36u);
+        blk->d[sub_i] = sc;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint8_t lo = encode_e2m1(tg[base + j],      inv_s);
+            uint8_t hi = encode_e2m1(tg[base + j + 8u], inv_s);
+            blk->qs[sub_i * 8u + j] = lo | (hi << 4);
+        }
+    }
+}
+
+struct BatchedIdxAppendParams {
+    uint64_t ikn_off;
+    int32_t  pos0;
+    uint32_t T;
+    float    theta_base;
+    float    eps;
+};
+
+// Single-threadgroup batched block-4 indexer append across T tokens (register-resident tail!).
+// Dispatch: grid = (1, 1, 1), threadgroup = (128, 1, 1)
+kernel void qsa_indexer_append_batched(
+    device const float*              idx_raw    [[buffer(0)]], // [T * 128]
+    device const uchar*              dense_base [[buffer(1)]],
+    device float*                    idx_tail   [[buffer(2)]], // [3 * 128]
+    device float*                    idx_dead   [[buffer(3)]], // [128]
+    device float*                    idx_pooled [[buffer(4)]], // [max_blocks * 128]
+    constant BatchedIdxAppendParams& p          [[buffer(5)]],
+    uint                             d          [[thread_index_in_threadgroup]],
+    uint                             lane       [[thread_index_in_simdgroup]],
+    uint                             sg         [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float vals[128];
+    threadgroup float partials[4];
+
+    float t0 = idx_tail[0 * 128 + int(d)];
+    float t1 = idx_tail[1 * 128 + int(d)];
+    float t2 = idx_tail[2 * 128 + int(d)];
+    float dead = idx_dead[d];
+    device const float* gamma = (device const float*)(dense_base + p.ikn_off);
+    const float g_d = gamma[d];
+    const float theta_scale = pow(p.theta_base, -2.0f / 64.0f);
+    const float pair_pow = (d < 64u) ? pow(theta_scale, float(d % 32u)) : 0.0f;
+
+    for (uint ti = 0u; ti < p.T; ++ti) {
+        const int cur_p = p.pos0 + int(ti);
+        const int slot = cur_p % 4;
+        const float incoming = float(half(idx_raw[uint64_t(ti) * 128u + d]));
+        if (slot == 0) t0 = incoming;
+        else if (slot == 1) t1 = incoming;
+        else if (slot == 2) t2 = incoming;
+
+        if (cur_p != 0 && slot != 3) continue;
+
+        const float mean = (cur_p == 0) ? incoming : (0.25f * (t0 + t1 + t2 + incoming));
+        float ss = simd_sum(mean * mean);
+        if (lane == 0u) partials[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float tot = partials[0] + partials[1] + partials[2] + partials[3];
+        const float scale = rsqrt(tot / 128.0f + p.eps);
+
+        vals[d] = mean * scale * g_d;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float y = vals[d];
+        const int b = cur_p / 4;
+        const int rpos = (cur_p == 0) ? 0 : (4 * b);
+        if (d < 64u) {
+            const uint pair = d % 32u;
+            const float ang = float(rpos) * pair_pow;
+            const float c = cos(ang), s = sin(ang);
+            const float a = vals[pair], z = vals[pair + 32u];
+            y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);
+        }
+        idx_pooled[uint64_t(b) * 128u + d] = y;
+        if (cur_p == 0) {
+            dead = y;
+        } else {
+            idx_pooled[uint64_t(b + 1) * 128u + d] = dead;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    idx_tail[0 * 128 + int(d)] = t0;
+    idx_tail[1 * 128 + int(d)] = t1;
+    idx_tail[2 * 128 + int(d)] = t2;
+    idx_dead[d] = dead;
+}
+
 // QSA Indexer block scoring: scores[b] = sum_{h=0..3} relu(dot(q_idx[h], pooled[b]))
 // Dispatch: grid = ((n_bid + 4) / 4, 1, 1), threadgroup = (128, 1, 1) -> 4 simdgroups (1 block per simdgroup)
 struct IdxScoreParams {
