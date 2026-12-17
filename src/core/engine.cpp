@@ -352,6 +352,44 @@ bool ObsidianEngine::generate_multimodal(
     const bool spec_on = use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 1;
     const int n_new = static_cast<int>(prompt_tokens.size() - common);
 
+    // Build interleaved 3D M-RoPE position table (t, h, w) for multimodal prompts:
+    //   Text tokens: t = h = w = p, p += 1
+    //   Image grid (nx, ny) at p: token j -> (p, p + j / nx, p + j % nx), then p += max(nx, ny)
+    //   Post-prompt decode tokens at cell c >= prompt_len: t = h = w = c + tail_delta
+    if (visual_spans.empty()) {
+        sl.handle->set_mrope(nullptr, 0, 0);
+    } else {
+        std::vector<int32_t> mrope_thw(prompt_tokens.size() * 3u);
+        int64_t p = 0;
+        size_t si = 0;
+        for (size_t i = 0; i < prompt_tokens.size(); ) {
+            while (si < visual_spans.size() && static_cast<size_t>(visual_spans[si].token_pos) < i) ++si;
+            if (si < visual_spans.size() && static_cast<size_t>(visual_spans[si].token_pos) == i) {
+                const auto& vs = visual_spans[si++];
+                const int nx = vs.merge_w;
+                const int ny = vs.merge_h;
+                const bool has_grid = (nx > 0 && ny > 0 && nx * ny == vs.n_tokens);
+                const int cnt = std::min(vs.n_tokens, static_cast<int>(prompt_tokens.size() - i));
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t c = i + static_cast<size_t>(j);
+                    mrope_thw[c * 3u + 0u] = static_cast<int32_t>(has_grid ? p : (p + j));
+                    mrope_thw[c * 3u + 1u] = static_cast<int32_t>(has_grid ? (p + j / nx) : (p + j));
+                    mrope_thw[c * 3u + 2u] = static_cast<int32_t>(has_grid ? (p + j % nx) : (p + j));
+                }
+                i += static_cast<size_t>(cnt);
+                p += has_grid ? std::max(nx, ny) : cnt;
+            } else {
+                mrope_thw[i * 3u + 0u] = static_cast<int32_t>(p);
+                mrope_thw[i * 3u + 1u] = static_cast<int32_t>(p);
+                mrope_thw[i * 3u + 2u] = static_cast<int32_t>(p);
+                ++p;
+                ++i;
+            }
+        }
+        const int tail_delta = static_cast<int>(p - static_cast<int64_t>(prompt_tokens.size()));
+        sl.handle->set_mrope(mrope_thw.data(), static_cast<int>(prompt_tokens.size()), tail_delta);
+    }
+
     // Identify natural chat-turn checkpoint boundaries (<|im_end|>) for instant multi-turn & system-prompt reuse
     const int32_t im_end = tokenizer_.im_end_id();
     size_t sys_ckpt_pos = 0;

@@ -5,6 +5,13 @@
 // 10 of 40 layers (l % 4 == 3) - Constant-time O(2048) decode up to 1M context!
 // ============================================================================
 
+// Interleaved 3D M-RoPE lookup (Qwen4 IMRoPE sections 11/11/10/0 -> pair % 3 selects t, h, w)
+inline int mrope_coord(device const int32_t* tab, int mrope_len, int mrope_delta, int cell, uint pair) {
+    if (mrope_len <= 0) return cell;
+    if (cell >= 0 && cell < mrope_len) return tab[uint64_t(cell) * 3u + (pair % 3u)];
+    return cell + mrope_delta;
+}
+
 struct NormRopeParams {
     uint64_t norm_off;
     uint32_t n_rows;
@@ -14,14 +21,18 @@ struct NormRopeParams {
     float    theta_base;
     float    eps;
     uint32_t src_stride; // 2*head_dim when splitting q_full -> q_cur, else head_dim
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
-// Fused Q/K split + RMSNorm + NeoX RoPE (head_dim <= 256 -> 1 threadgroup per head, 256 threads)
+// Fused Q/K split + RMSNorm + NeoX Interleaved 3D M-RoPE (head_dim <= 256 -> 1 threadgroup per head, 256 threads)
 kernel void qsa_norm_rope(
     device const float*      src        [[buffer(0)]],
     device const uchar*      dense_base [[buffer(1)]],
     device float*            dst        [[buffer(2)]],
     constant NormRopeParams& p          [[buffer(3)]],
+    device const int32_t*    mrope_tab  [[buffer(4)]],
     uint                     row        [[threadgroup_position_in_grid]],
     uint                     tid        [[thread_index_in_threadgroup]],
     uint                     lane       [[thread_index_in_simdgroup]],
@@ -50,7 +61,8 @@ kernel void qsa_norm_rope(
         if (d < p.n_rot) {
             const uint pair = d % half_rot;
             const float theta_scale = pow(p.theta_base, -2.0f / float(p.n_rot));
-            const float ang = float(p.pos) * pow(theta_scale, float(pair));
+            const int mp = mrope_coord(mrope_tab, p.mrope_len, p.mrope_delta, p.pos, pair);
+            const float ang = float(mp) * pow(theta_scale, float(pair));
             const float c = cos(ang);
             const float s = sin(ang);
             const float a = buf[pair];
@@ -159,6 +171,9 @@ struct IdxAppendParams {
     int32_t  pos;
     float    theta_base;
     float    eps;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
 kernel void qsa_indexer_append(
@@ -168,6 +183,7 @@ kernel void qsa_indexer_append(
     device float*             idx_dead   [[buffer(3)]], // [128]
     device float*             idx_pooled [[buffer(4)]], // [max_blocks * 128]
     constant IdxAppendParams& p          [[buffer(5)]],
+    device const int32_t*     mrope_tab  [[buffer(6)]],
     uint                      d          [[thread_index_in_threadgroup]],
     uint                      lane       [[thread_index_in_simdgroup]],
     uint                      sg         [[simdgroup_index_in_threadgroup]])
@@ -202,7 +218,8 @@ kernel void qsa_indexer_append(
     if (d < 64u) {
         const uint pair = d % 32u;
         const float theta_scale = pow(p.theta_base, -2.0f / 64.0f);
-        const float ang = float(rpos) * pow(theta_scale, float(pair));
+        const int mp = (p.pos == 0) ? 0 : mrope_coord(mrope_tab, p.mrope_len, p.mrope_delta, rpos, pair);
+        const float ang = float(mp) * pow(theta_scale, float(pair));
         const float c = cos(ang), s = sin(ang);
         const float a = vals[pair], z = vals[pair + 32u];
         y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);
@@ -213,7 +230,7 @@ kernel void qsa_indexer_append(
 }
 
 // ============================================================================
-// Batched QSA Norm+RoPE, KV Append & Indexer Append Kernels (Obsidian v0.6.0)
+// Batched QSA Norm+RoPE, KV Append & Indexer Append Kernels (Obsidian v0.7.0)
 // Eliminates O(T) serial per-token kernel dispatches across all 10 QSA layers!
 // ============================================================================
 
@@ -230,6 +247,9 @@ struct BatchedNormRopeParams {
     uint32_t tok_src_stride; // per-token stride in src (floats)
     uint32_t tok_dst_stride; // per-token stride in dst (floats)
     int32_t  min_pos_exclusive; // skip tokens with (pos0 + t + 1) <= min_pos_exclusive (0 = run all)
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
 // Dispatch: grid = (n_rows, T, 1), threadgroup = (head_dim, 1, 1) [256 or 128]
@@ -238,6 +258,7 @@ kernel void qsa_norm_rope_batched(
     device const uchar*             dense_base [[buffer(1)]],
     device float*                   dst        [[buffer(2)]],
     constant BatchedNormRopeParams& p          [[buffer(3)]],
+    device const int32_t*           mrope_tab  [[buffer(4)]],
     uint2                           tgid       [[threadgroup_position_in_grid]],
     uint                            tid        [[thread_index_in_threadgroup]],
     uint                            lane       [[thread_index_in_simdgroup]],
@@ -274,7 +295,8 @@ kernel void qsa_norm_rope_batched(
         if (d < p.n_rot) {
             const uint pair = d % half_rot;
             const float theta_scale = pow(p.theta_base, -2.0f / float(p.n_rot));
-            const float ang = float(cur_p) * pow(theta_scale, float(pair));
+            const int mp = mrope_coord(mrope_tab, p.mrope_len, p.mrope_delta, cur_p, pair);
+            const float ang = float(mp) * pow(theta_scale, float(pair));
             const float c = cos(ang);
             const float s = sin(ang);
             const float a = buf[pair];
@@ -358,6 +380,8 @@ struct BatchedIdxAppendParams {
     uint32_t T;
     float    theta_base;
     float    eps;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
 };
 
 // Single-threadgroup batched block-4 indexer append across T tokens (register-resident tail!).
@@ -369,6 +393,7 @@ kernel void qsa_indexer_append_batched(
     device float*                    idx_dead   [[buffer(3)]], // [128]
     device float*                    idx_pooled [[buffer(4)]], // [max_blocks * 128]
     constant BatchedIdxAppendParams& p          [[buffer(5)]],
+    device const int32_t*            mrope_tab  [[buffer(6)]],
     uint                             d          [[thread_index_in_threadgroup]],
     uint                             lane       [[thread_index_in_simdgroup]],
     uint                             sg         [[simdgroup_index_in_threadgroup]])
@@ -410,7 +435,8 @@ kernel void qsa_indexer_append_batched(
         const int rpos = (cur_p == 0) ? 0 : (4 * b);
         if (d < 64u) {
             const uint pair = d % 32u;
-            const float ang = float(rpos) * pair_pow;
+            const int mp = (cur_p == 0) ? 0 : mrope_coord(mrope_tab, p.mrope_len, p.mrope_delta, rpos, pair);
+            const float ang = float(mp) * pair_pow;
             const float c = cos(ang), s = sin(ang);
             const float a = vals[pair], z = vals[pair + 32u];
             y = (d < 32u) ? (a * c - z * s) : (a * s + z * c);

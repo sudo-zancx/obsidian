@@ -417,6 +417,28 @@ bool VisionEncoder::load_from_basalt(const BasaltFile& bf, int n_threads, std::s
         tensors_[ri.name] = std::move(ref);
     }
 
+    // Pre-sum dual-frame patch_embd weights (w0 + w1) into contiguous FP32 for fast NEON SIMD projection
+    patch_w_sum_.clear();
+    const auto* pe0 = find_tensor("v.patch_embd.weight");
+    const auto* pe1 = find_tensor("v.patch_embd.weight.1");
+    if (pe0) {
+        const size_t n_elems = static_cast<size_t>(cfg_.embd) * 3u * static_cast<size_t>(cfg_.patch_size) * static_cast<size_t>(cfg_.patch_size);
+        if (pe0->bytes >= n_elems * ((pe0->type == 0) ? 4u : 2u)) {
+            patch_w_sum_.resize(n_elems);
+            const auto* w0_f = (pe0->type == 0) ? reinterpret_cast<const float*>(pe0->data) : nullptr;
+            const auto* w0_b = (pe0->type == 30) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
+            const auto* w0_h = (pe0->type == 1) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
+            const auto* w1_f = (pe1 && pe1->type == 0) ? reinterpret_cast<const float*>(pe1->data) : nullptr;
+            const auto* w1_b = (pe1 && pe1->type == 30) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
+            const auto* w1_h = (pe1 && pe1->type == 1) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
+            for (size_t i = 0; i < n_elems; ++i) {
+                float w = w0_f ? w0_f[i] : (w0_b ? bf16_to_f32(w0_b[i]) : f16_to_f32(w0_h[i]));
+                if (pe1) w += w1_f ? w1_f[i] : (w1_b ? bf16_to_f32(w1_b[i]) : f16_to_f32(w1_h[i]));
+                patch_w_sum_[i] = w;
+            }
+        }
+    }
+
     loaded_ = true;
     return true;
 }
@@ -516,13 +538,23 @@ bool VisionEncoder::prepare_patches(
             vision_axis_taps(gy, py, y0, y1, fy);
 
             float* xt = out_x.data() + static_cast<size_t>(t) * E;
+            const bool have_wsum = (patch_w_sum_.size() == static_cast<size_t>(E) * static_cast<size_t>(patch_elems));
+            const float w00 = (1.0f - fx) * (1.0f - fy);
+            const float w01 = fx * (1.0f - fy);
+            const float w10 = (1.0f - fx) * fy;
+            const float w11 = fx * fy;
+            const size_t p00_off = (static_cast<size_t>(y0) * 48 + x0) * E;
+            const size_t p01_off = (static_cast<size_t>(y0) * 48 + x1) * E;
+            const size_t p10_off = (static_cast<size_t>(y1) * 48 + x0) * E;
+            const size_t p11_off = (static_cast<size_t>(y1) * 48 + x1) * E;
             for (int e = 0; e < E; ++e) {
                 const size_t base_e = static_cast<size_t>(e) * patch_elems;
                 float acc = pb[e];
-                if (w0_f && w1_f) {
-                    const float* r0 = w0_f + base_e;
-                    const float* r1 = w1_f + base_e;
-                    for (int k = 0; k < patch_elems; ++k) acc += (r0[k] + r1[k]) * patch[static_cast<size_t>(k)];
+                if (have_wsum) {
+                    acc += dot_f32_simd(patch_w_sum_.data() + base_e, patch.data(), patch_elems);
+                } else if (w0_f && w1_f) {
+                    acc += dot_f32_simd(w0_f + base_e, patch.data(), patch_elems)
+                         + dot_f32_simd(w1_f + base_e, patch.data(), patch_elems);
                 } else {
                     for (int k = 0; k < patch_elems; ++k) {
                         float wk = w0_f ? w0_f[base_e + k] : (w0_b ? bf16_to_f32(w0_b[base_e + k]) : f16_to_f32(w0_h[base_e + k]));
@@ -532,14 +564,10 @@ bool VisionEncoder::prepare_patches(
                         acc += wk * patch[static_cast<size_t>(k)];
                     }
                 }
-                auto load_pos = [&](int r_idx, int c_idx) -> float {
-                    const size_t idx = (static_cast<size_t>(r_idx) * 48 + c_idx) * E + e;
-                    return pos_f ? pos_f[idx] : bf16_to_f32(pos_b[idx]);
-                };
-                const float pe = load_pos(y0, x0) * (1 - fx) * (1 - fy)
-                               + load_pos(y0, x1) * fx * (1 - fy)
-                               + load_pos(y1, x0) * (1 - fx) * fy
-                               + load_pos(y1, x1) * fx * fy;
+                const float pe = pos_f
+                    ? (pos_f[p00_off + e] * w00 + pos_f[p01_off + e] * w01 + pos_f[p10_off + e] * w10 + pos_f[p11_off + e] * w11)
+                    : (bf16_to_f32(pos_b[p00_off + e]) * w00 + bf16_to_f32(pos_b[p01_off + e]) * w01
+                     + bf16_to_f32(pos_b[p10_off + e]) * w10 + bf16_to_f32(pos_b[p11_off + e]) * w11);
                 xt[e] = acc + pe;
             }
         }

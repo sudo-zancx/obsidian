@@ -20,6 +20,8 @@ struct EncodedImage;
 struct VisualEmbedSpan {
     int token_pos = 0;           // Absolute prompt token index where visual tokens begin
     int n_tokens = 0;            // Number of consecutive <|image_pad|> tokens replaced
+    int merge_w = 0;             // Merged spatial grid width (nx) for 3D M-RoPE
+    int merge_h = 0;             // Merged spatial grid height (ny) for 3D M-RoPE
     const float* embeddings = nullptr; // [n_tokens * n_embd] contiguous float32
     uint64_t media_hash = 0;     // Content hash for exact KV prefix-cache validation
 };
@@ -45,6 +47,8 @@ struct SessionHandle {
     // Fast GPU-to-GPU checkpoint save/restore for recurrent GDN + PLE + QSA state (ckpt_id: 0=system, 1=turn)
     virtual bool save_checkpoint(int /*ckpt_id*/) { return false; }
     virtual bool restore_checkpoint(int /*ckpt_id*/, int /*target_pos*/) { return false; }
+    // Interleaved 3D M-RoPE table [n_cells * 3] (t, h, w) for multimodal prompts; cells >= n_cells shift by tail_delta
+    virtual void set_mrope(const int32_t* /*pos_thw*/, int /*n_cells*/, int /*tail_delta*/) {}
 };
 
 struct StepStats {

@@ -92,6 +92,7 @@ private:
     uint64_t bytes_ = 0;
     std::vector<uint8_t> owned_;
     std::unordered_map<std::string, VisionTensorRef> tensors_;
+    std::vector<float> patch_w_sum_; // Pre-summed [embd * 3 * P * P] FP32 for fast NEON patch projection
 };
 
 } // namespace obsidian

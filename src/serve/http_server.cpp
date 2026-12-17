@@ -505,12 +505,15 @@ bool append_content_pieces(
             push_text("<tool_call>\n{\"name\":\"" + json_escape(nm) + "\",\"arguments\":" + args + "}\n</tool_call>");
         } else if (type == "image_url" || type == "image") {
             std::string url;
-            int max_pixels = 589824;
+            int max_pixels = 1048576; // ~1024 visual tokens (sharp 1344x768 on 16:9 screenshots!)
             if (auto* iu = blk.get("image_url")) {
                 if (iu->is_string()) url = iu->as_str();
                 else if (iu->is_object()) {
                     if (auto* u = iu->get("url")) url = u->as_str();
-                    if (auto* d = iu->get("detail"); d && d->as_str() == "low") max_pixels = 262144;
+                    if (auto* d = iu->get("detail")) {
+                        if (d->as_str() == "low") max_pixels = 262144;
+                        else if (d->as_str() == "high") max_pixels = 2097152;
+                    }
                 }
             } else if (auto* src = blk.get("source"); src && src->is_object()) {
                 if (auto* d = src->get("data")) url = d->as_str();
@@ -750,7 +753,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.6.0\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.7.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -977,6 +980,8 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     VisualEmbedSpan span;
                     span.token_pos  = static_cast<int>(ids.size());
                     span.n_tokens   = p.encoded.n_tokens;
+                    span.merge_w    = p.encoded.merge_w;
+                    span.merge_h    = p.encoded.merge_h;
                     span.embeddings = p.encoded.embeddings.data();
                     span.media_hash = p.media_hash;
                     visual_spans.push_back(span);

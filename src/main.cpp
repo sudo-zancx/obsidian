@@ -14,7 +14,7 @@
 
 using namespace obsidian;
 
-static constexpr const char* kObsidianVersion = "0.6.0";
+static constexpr const char* kObsidianVersion = "0.7.0";
 
 static void print_usage() {
     std::printf(

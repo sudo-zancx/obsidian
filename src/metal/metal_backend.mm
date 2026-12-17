@@ -151,6 +151,9 @@ struct BatchedNormRopeParams {
     uint32_t tok_src_stride;
     uint32_t tok_dst_stride;
     int32_t  min_pos_exclusive;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
 struct BatchedKvAppendParams {
@@ -166,6 +169,8 @@ struct BatchedIdxAppendParams {
     uint32_t T;
     float    theta_base;
     float    eps;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
 };
 
 struct NormRopeParams {
@@ -177,6 +182,9 @@ struct NormRopeParams {
     float    theta_base;
     float    eps;
     uint32_t src_stride;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
 struct KvAppendParams {
@@ -190,6 +198,9 @@ struct IdxAppendParams {
     int32_t  pos;
     float    theta_base;
     float    eps;
+    int32_t  mrope_len;
+    int32_t  mrope_delta;
+    uint32_t _pad0;
 };
 
 struct IdxScoreParams {
@@ -535,6 +546,10 @@ struct MetalSession : public SessionHandle {
     PrefixCkpt ckpt[2];
     id<MTLBuffer> idx_scores_b = nil;
     uint32_t idx_scores_b_stride = 0;
+    id<MTLBuffer> mrope_tab = nil;
+    int mrope_cap = 0;
+    int mrope_len = 0;
+    int mrope_delta = 0;
 
     // Per-layer persistent states
     std::vector<id<MTLBuffer>> gdn_state; // [30] of [128 * 32 * 128 * 4]
@@ -665,7 +680,11 @@ struct MetalSession : public SessionHandle {
         exp_parts_b     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * cfg.n_embd * 4, "exp_parts_b");
         logits_buf    = alloc_shared(dev, 8ull * static_cast<uint64_t>(cfg.vocab_size) * 4, "logits_b");
         taps_buf      = alloc_shared(dev, B * 8ull * static_cast<uint64_t>(cfg.n_embd) * 4, "taps_b");
-        return ple_hist && snap_ple_hist && replay_ple_norm &&
+        mrope_cap     = 4096;
+        mrope_tab     = alloc_shared(dev, static_cast<uint64_t>(mrope_cap) * 3ull * 4ull, "mrope_tab");
+        mrope_len     = 0;
+        mrope_delta   = 0;
+        return ple_hist && snap_ple_hist && replay_ple_norm && mrope_tab &&
                tok_ids_b && R && xn && hc_lo && hc_gate && mixed && block_out && inject &&
                ple_emb && ple_key && ple_val && ple_gated && ple_norm &&
                qkv && h_gdn && z_gdn && y_gdn && gdn_gate && gdn_beta &&
@@ -679,10 +698,35 @@ struct MetalSession : public SessionHandle {
         cur_pos = 0;
         ple_prev[0] = -1;
         ple_prev[1] = -1;
+        mrope_len = 0;
+        mrope_delta = 0;
         for (auto b : gdn_state) std::memset(b.contents, 0, b.length);
         for (auto b : gdn_conv)  std::memset(b.contents, 0, b.length);
         for (auto& q : qsa)      q.reset();
         if (ple_hist) std::memset(ple_hist.contents, 0, ple_hist.length);
+    }
+
+    void set_mrope(const int32_t* pos_thw, int n_cells, int tail_delta) override {
+        if (!pos_thw || n_cells <= 0) {
+            mrope_len = 0;
+            mrope_delta = 0;
+            return;
+        }
+        if (n_cells > mrope_cap) {
+            int new_cap = std::max(mrope_cap, 4096);
+            while (new_cap < n_cells) new_cap *= 2;
+            id<MTLBuffer> nb = alloc_shared(dev_ref, static_cast<uint64_t>(new_cap) * 3ull * 4ull, "mrope_tab");
+            if (!nb) {
+                mrope_len = 0;
+                mrope_delta = 0;
+                return;
+            }
+            mrope_tab = nb;
+            mrope_cap = new_cap;
+        }
+        std::memcpy(mrope_tab.contents, pos_thw, static_cast<size_t>(n_cells) * 3u * sizeof(int32_t));
+        mrope_len = n_cells;
+        mrope_delta = tail_delta;
     }
 
     bool ensure_idx_scores_b(uint32_t need_stride) {
@@ -1501,11 +1545,13 @@ public:
                     if (T == 1) {
                         const int cur_p = pos0;
                         NormRopeParams krp{lw.attn_k_norm.section_off, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
-                                           uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.head_dim)};
-                        [enc setBuffer:s.k_cur    offset:0 atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                        [enc setBuffer:s.k_cur    offset:0 atIndex:2];
+                                           uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.head_dim),
+                                           s.mrope_len, s.mrope_delta, 0u};
+                        [enc setBuffer:s.k_cur     offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                        [enc setBuffer:s.k_cur     offset:0 atIndex:2];
                         [enc setBytes:&krp length:sizeof(krp) atIndex:3];
+                        [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                         dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_kv_heads, 1, 1), MTLSizeMake(256, 1, 1));
 
                         KvAppendParams kap{cur_p, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
@@ -1520,21 +1566,25 @@ public:
                             dispatch(pso_kv_app_nvfp4_, MTLSizeMake(cfg.n_kv_heads, 2, 1), MTLSizeMake(256, 1, 1));
                         }
 
-                        IdxAppendParams iap{lw.idx_k_norm.section_off, cur_p, cfg.rope_theta, cfg.rms_eps};
+                        IdxAppendParams iap{lw.idx_k_norm.section_off, cur_p, cfg.rope_theta, cfg.rms_eps,
+                                            s.mrope_len, s.mrope_delta, 0u};
                         [enc setBuffer:s.idx_raw    offset:0 atIndex:0];
                         [enc setBuffer:buf_dense_   offset:0 atIndex:1];
                         [enc setBuffer:qs.idx_tail  offset:0 atIndex:2];
                         [enc setBuffer:qs.idx_dead  offset:0 atIndex:3];
                         [enc setBuffer:qs.idx_pooled offset:0 atIndex:4];
                         [enc setBytes:&iap length:sizeof(iap) atIndex:5];
+                        [enc setBuffer:s.mrope_tab  offset:0 atIndex:6];
                         dispatch(pso_idx_append_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
 
                         NormRopeParams qrp{lw.attn_q_norm.section_off, uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
-                                           uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(2 * cfg.head_dim)};
-                        [enc setBuffer:s.q_full   offset:0 atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                        [enc setBuffer:s.q_cur    offset:0 atIndex:2];
+                                           uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(2 * cfg.head_dim),
+                                           s.mrope_len, s.mrope_delta, 0u};
+                        [enc setBuffer:s.q_full    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                        [enc setBuffer:s.q_cur     offset:0 atIndex:2];
                         [enc setBytes:&qrp length:sizeof(qrp) atIndex:3];
+                        [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                         dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
 
                         const int n_kv = cur_p + 1;
@@ -1544,11 +1594,13 @@ public:
                         if (n_kv > cfg.idx_top_k) {
                             enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, 0, s.idx_q, 0, 1);
                             NormRopeParams iqrp{lw.idx_q_norm.section_off, uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
-                                                uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.idx_dim)};
-                            [enc setBuffer:s.idx_q    offset:0 atIndex:0];
-                            [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                            [enc setBuffer:s.idx_q    offset:0 atIndex:2];
+                                                uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.idx_dim),
+                                                s.mrope_len, s.mrope_delta, 0u};
+                            [enc setBuffer:s.idx_q     offset:0 atIndex:0];
+                            [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                            [enc setBuffer:s.idx_q     offset:0 atIndex:2];
                             [enc setBytes:&iqrp length:sizeof(iqrp) atIndex:3];
+                            [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                             dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.idx_heads, 1, 1), MTLSizeMake(128, 1, 1));
 
                             const int n_bid = n_kv / 4;
@@ -1582,7 +1634,7 @@ public:
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         dispatch(pso_qsa_attn_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
                     } else {
-                        // Fully batched QSA Norm+RoPE, KV append & indexer append (v0.6.0: 5 dispatches vs 5*T!)
+                        // Fully batched QSA Norm+RoPE (with 3D M-RoPE), KV append & indexer append
                         const bool need_indexer = (pos0 + T > cfg.idx_top_k);
                         if (need_indexer) {
                             enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, 0, s.idx_q, 0, T);
@@ -1592,12 +1644,14 @@ public:
                             lw.attn_k_norm.section_off, uint32_t(T), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
                             uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
                             uint32_t(cfg.head_dim), uint32_t(cfg.n_kv_heads * cfg.head_dim),
-                            uint32_t(cfg.n_kv_heads * cfg.head_dim), 0
+                            uint32_t(cfg.n_kv_heads * cfg.head_dim), 0,
+                            s.mrope_len, s.mrope_delta, 0u
                         };
-                        [enc setBuffer:s.k_cur    offset:0 atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                        [enc setBuffer:s.k_cur    offset:0 atIndex:2];
+                        [enc setBuffer:s.k_cur     offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                        [enc setBuffer:s.k_cur     offset:0 atIndex:2];
                         [enc setBytes:&bkrp length:sizeof(bkrp) atIndex:3];
+                        [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                         dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.n_kv_heads, T, 1), MTLSizeMake(256, 1, 1));
 
                         BatchedKvAppendParams bkap{pos0, uint32_t(T), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
@@ -1612,25 +1666,29 @@ public:
                             dispatch(pso_kv_app_nvfp4_b_, MTLSizeMake(cfg.n_kv_heads, 2, T), MTLSizeMake(256, 1, 1));
                         }
 
-                        BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(T), cfg.rope_theta, cfg.rms_eps};
+                        BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(T), cfg.rope_theta, cfg.rms_eps,
+                                                    s.mrope_len, s.mrope_delta};
                         [enc setBuffer:s.idx_raw    offset:0 atIndex:0];
                         [enc setBuffer:buf_dense_   offset:0 atIndex:1];
                         [enc setBuffer:qs.idx_tail  offset:0 atIndex:2];
                         [enc setBuffer:qs.idx_dead  offset:0 atIndex:3];
                         [enc setBuffer:qs.idx_pooled offset:0 atIndex:4];
                         [enc setBytes:&biap length:sizeof(biap) atIndex:5];
+                        [enc setBuffer:s.mrope_tab  offset:0 atIndex:6];
                         dispatch(pso_idx_append_b_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
 
                         BatchedNormRopeParams bqrp{
                             lw.attn_q_norm.section_off, uint32_t(T), uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
                             uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
                             uint32_t(2 * cfg.head_dim), uint32_t(cfg.n_heads * 2 * cfg.head_dim),
-                            uint32_t(cfg.n_heads * cfg.head_dim), 0
+                            uint32_t(cfg.n_heads * cfg.head_dim), 0,
+                            s.mrope_len, s.mrope_delta, 0u
                         };
-                        [enc setBuffer:s.q_full   offset:0 atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                        [enc setBuffer:s.q_cur    offset:0 atIndex:2];
+                        [enc setBuffer:s.q_full    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                        [enc setBuffer:s.q_cur     offset:0 atIndex:2];
                         [enc setBytes:&bqrp length:sizeof(bqrp) atIndex:3];
+                        [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                         dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.n_heads, T, 1), MTLSizeMake(256, 1, 1));
 
                         if (need_indexer) {
@@ -1638,12 +1696,14 @@ public:
                                 lw.idx_q_norm.section_off, uint32_t(T), uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
                                 uint32_t(cfg.rope_dim), pos0, cfg.rope_theta, cfg.rms_eps,
                                 uint32_t(cfg.idx_dim), uint32_t(cfg.idx_heads * cfg.idx_dim),
-                                uint32_t(cfg.idx_heads * cfg.idx_dim), cfg.idx_top_k
+                                uint32_t(cfg.idx_heads * cfg.idx_dim), cfg.idx_top_k,
+                                s.mrope_len, s.mrope_delta, 0u
                             };
-                            [enc setBuffer:s.idx_q    offset:0 atIndex:0];
-                            [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                            [enc setBuffer:s.idx_q    offset:0 atIndex:2];
+                            [enc setBuffer:s.idx_q     offset:0 atIndex:0];
+                            [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                            [enc setBuffer:s.idx_q     offset:0 atIndex:2];
                             [enc setBytes:&biqrp length:sizeof(biqrp) atIndex:3];
+                            [enc setBuffer:s.mrope_tab offset:0 atIndex:4];
                             dispatch(pso_qsa_norm_rope_b_, MTLSizeMake(cfg.idx_heads, T, 1), MTLSizeMake(128, 1, 1));
                         }
 
@@ -2089,13 +2149,15 @@ public:
                 } else {
                     const int qi = cfg.qsa_ordinal(l);
                     MetalQsaState& qs = s.qsa[qi];
-                    BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(out_accepted), cfg.rope_theta, cfg.rms_eps};
+                    BatchedIdxAppendParams biap{lw.idx_k_norm.section_off, pos0, uint32_t(out_accepted), cfg.rope_theta, cfg.rms_eps,
+                                                s.mrope_len, s.mrope_delta};
                     [enc setBuffer:s.replay_idx_raw[qi] offset:0 atIndex:0];
                     [enc setBuffer:buf_dense_           offset:0 atIndex:1];
                     [enc setBuffer:qs.idx_tail          offset:0 atIndex:2];
                     [enc setBuffer:qs.idx_dead          offset:0 atIndex:3];
                     [enc setBuffer:qs.idx_pooled        offset:0 atIndex:4];
                     [enc setBytes:&biap length:sizeof(biap) atIndex:5];
+                    [enc setBuffer:s.mrope_tab          offset:0 atIndex:6];
                     dispatch(pso_idx_append_b_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
                 }
             }
@@ -2689,7 +2751,7 @@ public:
                     [enc setBuffer:vit_V_    offset:0 atIndex:2];
                     [enc setBuffer:vit_attn_ offset:0 atIndex:3];
                     [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(H, Np, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, (Np + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 }
 
                 disp_gemm(aow, aob, vit_attn_, vit_x_, uint32_t(Np), uint32_t(E), uint32_t(E), 0u, 1u);
