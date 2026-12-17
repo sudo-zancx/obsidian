@@ -14,7 +14,7 @@
 
 using namespace obsidian;
 
-static constexpr const char* kObsidianVersion = "0.4.0";
+static constexpr const char* kObsidianVersion = "0.5.0";
 
 static void print_usage() {
     std::printf(
@@ -240,9 +240,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR: %s\n", err.c_str());
         return 1;
     }
-    std::printf("[obsidian] Ready | backend=%s | dflash2=%s | %s\n",
+    std::printf("[obsidian] Ready | backend=%s | dflash2=%s | vision=%s | %s\n",
                 engine.backend().name().c_str(),
-                engine.dflash2_active() ? "on" : "off",
+                engine.dflash2_active() ? (engine.dflash2_on_gpu() ? "gpu" : "cpu") : "off",
+                engine.vision_active() ? (engine.vision_on_gpu() ? "gpu" : "cpu") : "off",
                 engine.plan().summary().c_str());
     std::fflush(stdout);
 

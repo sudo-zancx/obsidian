@@ -57,6 +57,20 @@ bool ObsidianEngine::init(
         }
     }
 
+    vision_gpu_ = false;
+    media_cache_.clear();
+    if (model_.file().find_section("vision/mmproj") != nullptr) {
+        std::string verr;
+        if (vision_.load_from_basalt(model_.file(), cpu_threads, verr)) {
+            std::string vgerr;
+            if (backend_->init_vision_gpu(vision_, vgerr)) {
+                vision_gpu_ = true;
+            }
+        } else {
+            std::fprintf(stderr, "[obsidian] vision disabled: %s\n", verr.c_str());
+        }
+    }
+
     logits_.resize(static_cast<size_t>(model_.config().vocab_size));
     {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
@@ -199,8 +213,59 @@ bool ObsidianEngine::eval_prompt_logits(
     return true;
 }
 
+bool ObsidianEngine::encode_image_rgb(
+    const RgbImage& img,
+    uint64_t media_hash,
+    EncodedImage& out,
+    double& out_media_ms,
+    std::string& err,
+    int max_pixels)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    out_media_ms = 0.0;
+    if (!vision_.loaded()) {
+        err = "vision encoder not loaded in this .basalt pack";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (media_hash != 0) {
+        for (const auto& entry : media_cache_) {
+            if (entry.hash == media_hash) {
+                out = entry.enc;
+                out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+        }
+    }
+    bool ok = false;
+    if (vision_gpu_) {
+        ok = backend_->encode_vision_gpu(vision_, img, out, err, max_pixels);
+    } else {
+        ok = vision_.encode_rgb(img, out, err, max_pixels);
+    }
+    out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok) return false;
+    if (media_hash != 0) {
+        if (media_cache_.size() >= 32) media_cache_.pop_front();
+        media_cache_.push_back({media_hash, out});
+    }
+    return true;
+}
+
 bool ObsidianEngine::generate(
     const std::vector<int32_t>& prompt_tokens,
+    const SamplingParams& sp_in,
+    const std::function<bool(int32_t, const std::string&)>& on_token,
+    GenerateResult& out,
+    std::string& err)
+{
+    static const std::vector<VisualEmbedSpan> kNoVisual;
+    return generate_multimodal(prompt_tokens, kNoVisual, sp_in, on_token, out, err);
+}
+
+bool ObsidianEngine::generate_multimodal(
+    const std::vector<int32_t>& prompt_tokens,
+    const std::vector<VisualEmbedSpan>& visual_spans,
     const SamplingParams& sp_in,
     const std::function<bool(int32_t, const std::string&)>& on_token,
     GenerateResult& out,
@@ -235,8 +300,13 @@ bool ObsidianEngine::generate(
 
     out.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
-    // Acquire best-matching slot from SessionPool (longest exact prefix match or LRU)
-    const SlotMatch match = pool_.acquire_for_prompt(prompt_tokens);
+    // Acquire best-matching slot from SessionPool (longest exact prefix match or LRU, media-hash validated)
+    std::vector<std::pair<int, uint64_t>> media_tags;
+    media_tags.reserve(visual_spans.size());
+    for (const auto& vs : visual_spans) {
+        media_tags.push_back({vs.token_pos, vs.media_hash});
+    }
+    const SlotMatch match = pool_.acquire_for_prompt(prompt_tokens, media_tags);
     SessionSlot& sl = pool_.slot(match.slot_id);
     const size_t common = match.matched_prefix;
     out.cached_tokens = static_cast<int>(common);
@@ -255,6 +325,7 @@ bool ObsidianEngine::generate(
         // Self-heal: never leave a half-advanced KV/GDN/DFlash2 state in the slot after an error
         sl.handle->reset();
         sl.cached_tokens.clear();
+        sl.cached_media.clear();
         if (dflash2_.loaded()) dflash2_.reset();
         if (dflash2_gpu_) backend_->reset_dflash2_gpu();
         dflash2_slot_id_ = -1;
@@ -299,11 +370,14 @@ bool ObsidianEngine::generate(
             logits_.data(),
             nullptr,
             err,
-            spec_on ? &prompt_taps : nullptr)) {
+            spec_on ? &prompt_taps : nullptr,
+            visual_spans.empty() ? nullptr : visual_spans.data(),
+            static_cast<int>(visual_spans.size()))) {
         return fail_and_recover();
     }
     out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
     sl.cached_tokens = prompt_tokens;
+    sl.cached_media = media_tags;
 
     if (spec_on && tap_rows > 0) {
         const auto td0 = std::chrono::steady_clock::now();

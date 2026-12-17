@@ -286,6 +286,45 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+std::string json_stringify(const JsonValue& v) {
+    if (v.is_null()) return "null";
+    if (v.is_bool()) return v.as_bool() ? "true" : "false";
+    if (v.is_int())  return std::to_string(v.as_i64());
+    if (v.is_double()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.15g", v.as_f64());
+        return buf;
+    }
+    if (v.is_string()) {
+        return "\"" + json_escape(v.as_str()) + "\"";
+    }
+    if (v.is_array()) {
+        std::string out = "[";
+        const auto& arr = v.as_array();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0) out.push_back(',');
+            out += json_stringify(arr[i]);
+        }
+        out.push_back(']');
+        return out;
+    }
+    if (v.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto& [k, val] : v.as_object()) {
+            if (!first) out.push_back(',');
+            first = false;
+            out.push_back('"');
+            out += json_escape(k);
+            out += "\":";
+            out += json_stringify(val);
+        }
+        out.push_back('}');
+        return out;
+    }
+    return "null";
+}
+
 // ============================================================================
 // BasaltFile implementation
 // ============================================================================

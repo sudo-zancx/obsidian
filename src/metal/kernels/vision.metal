@@ -7,7 +7,9 @@
 // ============================================================================
 
 inline float gelu_tanh_f32(float x) {
-    return 0.5f * x * (1.0f + tanh(0.79788456080286535588f * x * (1.0f + 0.044715f * x * x)));
+    // Clamp inner argument so Metal fast-math tanh() never computes inf/inf = NaN for |x| > 10!
+    const float u = clamp(0.79788456080286535588f * x * (1.0f + 0.044715f * x * x), -10.0f, 10.0f);
+    return 0.5f * x * (1.0f + tanh(u));
 }
 
 struct VitLnParams {
@@ -107,7 +109,7 @@ kernel void vit_gemm_bf16_bias_mma(
             const uint c = idx & 31u;
             const uint gt = t0 + r;
             const uint gk = k0 + c;
-            As[idx] = (gt < p.T && gk < p.K) ? half(X[uint64_t(gt) * p.K + gk]) : half(0.0h);
+            As[idx] = (gt < p.T && gk < p.K) ? half(clamp(X[uint64_t(gt) * p.K + gk], -65000.0f, 65000.0f)) : half(0.0h);
 
             const uint gn = n0 + r;
             Bs[c * 32u + r] = (gn < p.N && gk < p.K) ? half(bf16_to_f32(W[uint64_t(gn) * p.K + gk])) : half(0.0h);
@@ -180,7 +182,7 @@ kernel void vit_attn_bidirectional(
     const float qv = active ? Q[uint64_t(t) * p.E + h * p.D + tid] : 0.0f;
 
     float acc = 0.0f;
-    float m_run = -INFINITY;
+    float m_run = -1e30f;
     float l_run = 0.0f;
 
     for (uint s = 0u; s < p.Np; ++s) {
@@ -193,8 +195,8 @@ kernel void vit_attn_bidirectional(
         const float sc = (partials[0] + partials[1] + partials[2] + partials[3]) * p.scale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float m_new = max(m_run, sc);
-        const float alpha = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+        const float m_new = (s == 0u) ? sc : max(m_run, sc);
+        const float alpha = (s == 0u) ? 0.0f : exp(m_run - m_new);
         const float beta  = exp(sc - m_new);
         acc   = fma(acc, alpha, vv * beta);
         l_run = fma(l_run, alpha, beta);
@@ -204,4 +206,48 @@ kernel void vit_attn_bidirectional(
     if (active) {
         attn_out[uint64_t(t) * p.E + h * p.D + tid] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
     }
+}
+
+// Split QKV [Np, 3*E] into Q, K, V [Np, E] and apply 2D RoPE to Q and K
+// Dispatch: grid = (H, Np, 1), threadgroup = (64, 1, 1) (lanes 0..35 handle pairs (j, j+36) for head_dim=72)
+struct VitRopeParams {
+    uint32_t Np;
+    uint32_t E;
+    uint32_t H;
+    uint32_t D;
+};
+
+kernel void vit_split_qkv_rope(
+    device const float*     qkv  [[buffer(0)]],
+    device const float*     rope [[buffer(1)]], // [Np, 36, 2]
+    device float*           Q    [[buffer(2)]],
+    device float*           K    [[buffer(3)]],
+    device float*           V    [[buffer(4)]],
+    constant VitRopeParams& p    [[buffer(5)]],
+    uint2                   tgid [[threadgroup_position_in_grid]],
+    uint                    tid  [[thread_index_in_threadgroup]])
+{
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    const uint half_d = p.D >> 1;
+    if (h >= p.H || t >= p.Np || tid >= half_d) return;
+
+    device const float* rt = qkv + uint64_t(t) * (3u * p.E);
+    device const float* rp = rope + uint64_t(t) * (half_d * 2u);
+    const float c = rp[tid * 2u + 0u];
+    const float s = rp[tid * 2u + 1u];
+
+    const uint64_t dst = uint64_t(t) * p.E + h * p.D;
+    const float qa = rt[h * p.D + tid];
+    const float qb = rt[h * p.D + tid + half_d];
+    Q[dst + tid]          = qa * c - qb * s;
+    Q[dst + tid + half_d] = qa * s + qb * c;
+
+    const float ka = rt[p.E + h * p.D + tid];
+    const float kb = rt[p.E + h * p.D + tid + half_d];
+    K[dst + tid]          = ka * c - kb * s;
+    K[dst + tid + half_d] = ka * s + kb * c;
+
+    V[dst + tid]          = rt[2u * p.E + h * p.D + tid];
+    V[dst + tid + half_d] = rt[2u * p.E + h * p.D + tid + half_d];
 }

@@ -496,6 +496,19 @@ public:
         std::string& err,
         const TapCapture* taps = nullptr) override
     {
+        return forward_token_ex(handle, token_id, pos, out_logits, stats, err, taps, nullptr);
+    }
+
+    bool forward_token_ex(
+        SessionHandle& handle,
+        int32_t token_id,
+        int pos,
+        float* out_logits,
+        StepStats* stats,
+        std::string& err,
+        const TapCapture* taps,
+        const float* override_embd)
+    {
         auto& s = static_cast<CpuSession&>(handle);
         const auto& cfg = model_->config();
         const int H = cfg.n_embd;
@@ -505,16 +518,20 @@ public:
         const auto t_all = Clock::now();
         StepStats local_st{};
 
-        // 1. Token embedding (Q8_0) -> broadcast across all 4 Hyper-Connection streams R[0..3]
+        // 1. Token embedding (Q8_0) or projected multimodal embedding -> broadcast across all 4 HC streams R[0..3]
         {
             const auto t0 = Clock::now();
             if (token_id < 0 || token_id >= cfg.vocab_size) {
                 err = "token_id out of range";
                 return false;
             }
-            const size_t row_bytes = static_cast<size_t>(H / QK_Q8_0) * sizeof(BlockQ8_0);
-            const uint8_t* row_ptr = model_->token_embd_ptr() + static_cast<size_t>(token_id) * row_bytes;
-            dequant_q8_0_row(row_ptr, s.R.data(), H);
+            if (override_embd != nullptr) {
+                std::memcpy(s.R.data(), override_embd, static_cast<size_t>(H) * sizeof(float));
+            } else {
+                const size_t row_bytes = static_cast<size_t>(H / QK_Q8_0) * sizeof(BlockQ8_0);
+                const uint8_t* row_ptr = model_->token_embd_ptr() + static_cast<size_t>(token_id) * row_bytes;
+                dequant_q8_0_row(row_ptr, s.R.data(), H);
+            }
             for (int c = 1; c < HC; ++c) {
                 std::memcpy(s.R.data() + c * H, s.R.data(), static_cast<size_t>(H) * sizeof(float));
             }
@@ -687,16 +704,30 @@ public:
         float* out_last_logits,
         StepStats* stats,
         std::string& err,
-        const TapCapture* taps = nullptr) override
+        const TapCapture* taps = nullptr,
+        const VisualEmbedSpan* visual_spans = nullptr,
+        int n_visual_spans = 0) override
     {
         StepStats agg{};
+        const int H = model_->config().n_embd;
         const int tap_start = (taps && taps->out_taps && taps->max_rows > 0)
             ? std::max(0, n_tokens - taps->max_rows)
             : n_tokens;
         const size_t tap_row_stride = (taps && taps->n_targets > 0)
-            ? static_cast<size_t>(taps->n_targets) * static_cast<size_t>(model_->config().n_embd)
+            ? static_cast<size_t>(taps->n_targets) * static_cast<size_t>(H)
             : 0;
         for (int i = 0; i < n_tokens; ++i) {
+            const int abs_pos = pos0 + i;
+            const float* vis_emb = nullptr;
+            if (visual_spans && n_visual_spans > 0) {
+                for (int s_idx = 0; s_idx < n_visual_spans; ++s_idx) {
+                    const auto& sp = visual_spans[s_idx];
+                    if (abs_pos >= sp.token_pos && abs_pos < sp.token_pos + sp.n_tokens && sp.embeddings) {
+                        vis_emb = sp.embeddings + static_cast<size_t>(abs_pos - sp.token_pos) * H;
+                        break;
+                    }
+                }
+            }
             float* logits_ptr = (i == n_tokens - 1) ? out_last_logits : nullptr;
             TapCapture row_tap{};
             const TapCapture* tap_ptr = nullptr;
@@ -708,7 +739,7 @@ public:
                 tap_ptr = &row_tap;
             }
             StepStats st{};
-            if (!forward_token(handle, tokens[i], pos0 + i, logits_ptr, &st, err, tap_ptr)) return false;
+            if (!forward_token_ex(handle, tokens[i], abs_pos, logits_ptr, &st, err, tap_ptr, vis_emb)) return false;
             agg.total_ms += st.total_ms;
             agg.embed_ms += st.embed_ms;
             agg.ple_ms   += st.ple_ms;

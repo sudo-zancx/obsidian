@@ -1,9 +1,11 @@
 #include "obsidian/server.hpp"
+#include "obsidian/vision.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +40,7 @@ namespace {
 
 std::atomic<bool> g_shutdown_requested{false};
 std::atomic<int>  g_active_conns{0};
+std::atomic<uint64_t> g_call_seq{1};
 
 void on_signal(int) {
     g_shutdown_requested.store(true, std::memory_order_relaxed);
@@ -104,12 +107,276 @@ void send_sse_headers(sock_t fd) {
     send_str(fd, hdr);
 }
 
-std::string map_openai_finish_reason(const std::string& stop_reason) {
+std::string map_openai_finish_reason(const std::string& stop_reason, bool has_tool_calls = false) {
+    if (has_tool_calls) return "tool_calls";
     if (stop_reason == "max_tokens") return "length";
     return "stop";
 }
 
-// Flatten structured message content blocks cleanly into text
+uint64_t fnv1a_64(const uint8_t* data, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1ull;
+}
+
+bool base64_decode(const std::string& in, std::vector<uint8_t>& out) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((in.size() * 3) / 4);
+    uint32_t val = 0;
+    int bits = -8;
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        int8_t d = kDec[c];
+        if (d < 0) return false;
+        val = (val << 6) | static_cast<uint32_t>(d);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<uint8_t>((val >> bits) & 0xFFu));
+            bits -= 8;
+        }
+    }
+    return !out.empty();
+}
+
+bool decode_data_uri(const std::string& uri, std::vector<uint8_t>& out, std::string& err) {
+    const size_t comma = uri.find(',');
+    if (uri.rfind("data:", 0) == 0 && comma != std::string::npos) {
+        const std::string hdr = uri.substr(0, comma);
+        if (hdr.find(";base64") != std::string::npos) {
+            if (!base64_decode(uri.substr(comma + 1), out)) {
+                err = "invalid base64 payload in data URI";
+                return false;
+            }
+            return true;
+        }
+    }
+    // Also accept raw base64 directly if passed without data: prefix
+    if (base64_decode(uri, out)) return true;
+    err = "unsupported media URL (expected base64 data URI)";
+    return false;
+}
+
+std::string trim_ws(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+// ============================================================================
+// Tool Definitions Formatting & Tool Call Parsing (JSON + Qwen XML)
+// ============================================================================
+struct ParsedToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments_json; // Valid JSON object string
+};
+
+std::string format_tools_system_block(const JsonValue& tools_val, const JsonValue* tool_choice) {
+    if (!tools_val.is_array() || tools_val.as_array().empty()) return {};
+    if (tool_choice && tool_choice->is_string() && tool_choice->as_str() == "none") return {};
+
+    std::ostringstream oss;
+    oss << "\n\n# Tools\n\n"
+        << "You may call one or more functions to assist with the user query.\n\n"
+        << "You are provided with function signatures within <tools></tools> XML tags:\n"
+        << "<tools>\n";
+    for (const auto& t : tools_val.as_array()) {
+        if (!t.is_object()) continue;
+        // Convert Anthropic-style {name, description, input_schema} into OpenAI function envelope cleanly
+        if (t.has("input_schema") && !t.has("function")) {
+            oss << "{\"type\":\"function\",\"function\":{\"name\":"
+                << json_stringify(*t.get("name"));
+            if (auto* d = t.get("description")) oss << ",\"description\":" << json_stringify(*d);
+            if (auto* p = t.get("input_schema")) oss << ",\"parameters\":" << json_stringify(*p);
+            oss << "}}\n";
+        } else {
+            oss << json_stringify(t) << "\n";
+        }
+    }
+    oss << "</tools>\n\n"
+        << "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        << "<tool_call>\n"
+        << "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        << "</tool_call>";
+
+    if (tool_choice && tool_choice->is_string() && tool_choice->as_str() == "required") {
+        oss << "\nYou MUST invoke at least one tool using <tool_call>...</tool_call>.";
+    } else if (tool_choice && tool_choice->is_object()) {
+        std::string forced;
+        if (auto* fn = tool_choice->get("function"); fn && fn->is_object()) {
+            if (auto* nm = fn->get("name")) forced = nm->as_str();
+        } else if (auto* nm = tool_choice->get("name")) {
+            forced = nm->as_str();
+        }
+        if (!forced.empty()) {
+            oss << "\nYou MUST call the function \"" << forced << "\" using <tool_call>...</tool_call>.";
+        }
+    }
+    return oss.str();
+}
+
+bool parse_single_tool_call_body(const std::string& raw_body, ParsedToolCall& out) {
+    std::string body = trim_ws(raw_body);
+    if (body.empty()) return false;
+
+    // Strip optional markdown code fences inside <tool_call>
+    if (body.rfind("```", 0) == 0) {
+        size_t nl = body.find('\n');
+        if (nl != std::string::npos) body = body.substr(nl + 1);
+        size_t end_f = body.rfind("```");
+        if (end_f != std::string::npos) body = body.substr(0, end_f);
+        body = trim_ws(body);
+    }
+
+    // Format A: Standard JSON {"name": "...", "arguments": {...}}
+    if (!body.empty() && body[0] == '{') {
+        JsonValue j;
+        std::string jerr;
+        if (parse_json(body, j, jerr) && j.is_object()) {
+            const JsonValue* nm = j.get("name");
+            if (nm && nm->is_string() && !nm->as_str().empty()) {
+                out.name = nm->as_str();
+                const JsonValue* args = j.get("arguments");
+                if (!args) args = j.get("parameters");
+                if (!args || args->is_null()) {
+                    out.arguments_json = "{}";
+                } else if (args->is_string()) {
+                    // Already JSON-encoded string? Verify it parses as JSON, else wrap
+                    JsonValue chk;
+                    std::string cerr;
+                    if (parse_json(args->as_str(), chk, cerr)) {
+                        out.arguments_json = args->as_str();
+                    } else {
+                        out.arguments_json = "{}";
+                    }
+                } else {
+                    out.arguments_json = json_stringify(*args);
+                }
+                out.id = "call_obs_" + std::to_string(g_call_seq.fetch_add(1, std::memory_order_relaxed));
+                return true;
+            }
+        }
+    }
+
+    // Format B: Qwen3/Qwen4 XML <function=NAME><parameter=KEY>VAL</parameter>...</function>
+    const size_t fn_pos = body.find("<function=");
+    if (fn_pos != std::string::npos) {
+        const size_t fn_gt = body.find('>', fn_pos + 10);
+        if (fn_gt != std::string::npos) {
+            out.name = trim_ws(body.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
+            std::ostringstream args_oss;
+            args_oss << "{";
+            bool first = true;
+            size_t cur = fn_gt + 1;
+            while (true) {
+                const size_t p_start = body.find("<parameter=", cur);
+                if (p_start == std::string::npos) break;
+                const size_t p_gt = body.find('>', p_start + 11);
+                if (p_gt == std::string::npos) break;
+                const std::string key = trim_ws(body.substr(p_start + 11, p_gt - (p_start + 11)));
+                const size_t p_end = body.find("</parameter>", p_gt + 1);
+                const std::string val_raw = (p_end == std::string::npos)
+                    ? body.substr(p_gt + 1)
+                    : body.substr(p_gt + 1, p_end - (p_gt + 1));
+                std::string val = val_raw;
+                if (!val.empty() && val.front() == '\n') val.erase(val.begin());
+                if (!val.empty() && val.back() == '\n') val.pop_back();
+                if (!first) args_oss << ",";
+                first = false;
+                args_oss << "\"" << json_escape(key) << "\":";
+                // Preserve valid JSON numbers/booleans/objects/arrays, otherwise encode as string
+                JsonValue pv;
+                std::string perr;
+                const std::string vt = trim_ws(val);
+                if (!vt.empty() && (vt[0] == '{' || vt[0] == '[' || vt == "true" || vt == "false" || vt == "null") &&
+                    parse_json(vt, pv, perr)) {
+                    args_oss << json_stringify(pv);
+                } else {
+                    args_oss << "\"" << json_escape(val) << "\"";
+                }
+                if (p_end == std::string::npos) break;
+                cur = p_end + 12;
+            }
+            args_oss << "}";
+            if (!out.name.empty()) {
+                out.arguments_json = args_oss.str();
+                out.id = "call_obs_" + std::to_string(g_call_seq.fetch_add(1, std::memory_order_relaxed));
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void extract_tool_calls(const std::string& raw_text, std::string& clean_text, std::vector<ParsedToolCall>& calls) {
+    clean_text.clear();
+    calls.clear();
+    static const std::string kOpen = "<tool_call>";
+    static const std::string kClose = "</tool_call>";
+
+    size_t pos = 0;
+    while (pos < raw_text.size()) {
+        const size_t open = raw_text.find(kOpen, pos);
+        if (open == std::string::npos) {
+            clean_text.append(raw_text, pos, std::string::npos);
+            break;
+        }
+        clean_text.append(raw_text, pos, open - pos);
+        const size_t body_start = open + kOpen.size();
+        const size_t close = raw_text.find(kClose, body_start);
+        const std::string body = (close == std::string::npos)
+            ? raw_text.substr(body_start)
+            : raw_text.substr(body_start, close - body_start);
+        ParsedToolCall tc;
+        if (parse_single_tool_call_body(body, tc)) {
+            calls.push_back(std::move(tc));
+        } else {
+            // Keep unparseable text intact
+            clean_text.append(raw_text, open, (close == std::string::npos) ? std::string::npos : (close + kClose.size() - open));
+        }
+        if (close == std::string::npos) break;
+        pos = close + kClose.size();
+    }
+    if (!calls.empty()) {
+        clean_text = trim_ws(clean_text);
+    }
+}
+
+// ============================================================================
+// Multimodal Prompt Builder (exact token-ID alignment for images & videos)
+// ============================================================================
+struct PromptPiece {
+    bool is_image = false;
+    std::string text;
+    EncodedImage encoded;
+    uint64_t media_hash = 0;
+};
+
+// Flatten structured message content into text (used for system prompt & count_tokens)
 std::string flatten_content(const JsonValue& c) {
     if (c.is_string()) return c.as_str();
     if (!c.is_array()) return {};
@@ -121,17 +388,127 @@ std::string flatten_content(const JsonValue& c) {
         if (type == "text") {
             if (auto* t = blk.get("text")) out += t->as_str();
         } else if (type == "tool_result") {
-            if (auto* inner = blk.get("content")) out += flatten_content(*inner);
+            if (auto* inner = blk.get("content")) {
+                out += "<tool_response>\n" + flatten_content(*inner) + "\n</tool_response>";
+            }
         } else if (type == "tool_use") {
             const std::string nm = blk.get("name") ? blk.get("name")->as_str() : "tool";
-            out += "[tool_use: " + nm + "]";
+            const std::string args = blk.get("input") ? json_stringify(*blk.get("input")) : "{}";
+            out += "<tool_call>\n{\"name\":\"" + json_escape(nm) + "\",\"arguments\":" + args + "}\n</tool_call>";
         } else if (type == "image" || type == "image_url") {
             out += "[image]";
+        } else if (type == "video_url") {
+            out += "[video]";
         } else if (auto* t = blk.get("text")) {
             out += t->as_str();
         }
     }
     return out;
+}
+
+bool append_content_pieces(
+    const JsonValue& c,
+    ObsidianEngine& engine,
+    std::vector<PromptPiece>& out_pieces,
+    double& total_media_ms,
+    std::string& err)
+{
+    auto push_text = [&](const std::string& t) {
+        if (t.empty()) return;
+        if (!out_pieces.empty() && !out_pieces.back().is_image) {
+            out_pieces.back().text += t;
+        } else {
+            PromptPiece pp;
+            pp.is_image = false;
+            pp.text = t;
+            out_pieces.push_back(std::move(pp));
+        }
+    };
+
+    if (c.is_string()) { push_text(c.as_str()); return true; }
+    if (!c.is_array()) return true;
+
+    for (const auto& blk : c.as_array()) {
+        if (blk.is_string()) { push_text(blk.as_str()); continue; }
+        if (!blk.is_object()) continue;
+        const std::string type = blk.get("type") ? blk.get("type")->as_str() : "";
+        if (type == "text") {
+            if (auto* t = blk.get("text")) push_text(t->as_str());
+        } else if (type == "tool_result") {
+            if (auto* inner = blk.get("content")) {
+                push_text("<tool_response>\n" + flatten_content(*inner) + "\n</tool_response>");
+            }
+        } else if (type == "tool_use") {
+            const std::string nm = blk.get("name") ? blk.get("name")->as_str() : "tool";
+            const std::string args = blk.get("input") ? json_stringify(*blk.get("input")) : "{}";
+            push_text("<tool_call>\n{\"name\":\"" + json_escape(nm) + "\",\"arguments\":" + args + "}\n</tool_call>");
+        } else if (type == "image_url" || type == "image") {
+            std::string url;
+            int max_pixels = 589824;
+            if (auto* iu = blk.get("image_url")) {
+                if (iu->is_string()) url = iu->as_str();
+                else if (iu->is_object()) {
+                    if (auto* u = iu->get("url")) url = u->as_str();
+                    if (auto* d = iu->get("detail"); d && d->as_str() == "low") max_pixels = 262144;
+                }
+            } else if (auto* src = blk.get("source"); src && src->is_object()) {
+                if (auto* d = src->get("data")) url = d->as_str();
+            }
+            if (url.empty()) { push_text("[image]"); continue; }
+            if (!engine.vision_active()) { push_text("[image]"); continue; }
+
+            std::vector<uint8_t> raw;
+            if (!decode_data_uri(url, raw, err)) return false;
+            const uint64_t mhash = fnv1a_64(raw.data(), raw.size()) ^ (static_cast<uint64_t>(max_pixels) << 32);
+            RgbImage rgb;
+            if (!decode_image_memory(raw.data(), raw.size(), rgb, err)) return false;
+            EncodedImage enc;
+            double mms = 0.0;
+            if (!engine.encode_image_rgb(rgb, mhash, enc, mms, err, max_pixels)) return false;
+            total_media_ms += mms;
+            PromptPiece pp;
+            pp.is_image = true;
+            pp.encoded = std::move(enc);
+            pp.media_hash = mhash;
+            out_pieces.push_back(std::move(pp));
+        } else if (type == "video_url") {
+            std::string url;
+            int max_frames = 4;
+            float fps = 2.0f;
+            if (auto* vu = blk.get("video_url")) {
+                if (vu->is_string()) url = vu->as_str();
+                else if (vu->is_object()) {
+                    if (auto* u = vu->get("url")) url = u->as_str();
+                    if (auto* mf = vu->get("max_frames")) max_frames = static_cast<int>(mf->as_i64(4));
+                    if (auto* fp = vu->get("fps")) fps = static_cast<float>(fp->as_f64(2.0));
+                }
+            }
+            if (auto* mf = blk.get("max_frames")) max_frames = static_cast<int>(mf->as_i64(max_frames));
+            if (auto* fp = blk.get("fps")) fps = static_cast<float>(fp->as_f64(fps));
+            if (url.empty() || !engine.vision_active()) { push_text("[video]"); continue; }
+
+            std::vector<uint8_t> raw;
+            if (!decode_data_uri(url, raw, err)) return false;
+            std::vector<RgbImage> frames;
+            if (!decode_video_frames_memory(raw.data(), raw.size(), max_frames, fps, frames, err)) return false;
+            const int per_frame_max_pixels = (frames.size() >= 4) ? 262144 : 409600;
+            for (const auto& fr : frames) {
+                const uint64_t fhash = fnv1a_64(fr.rgb.data(), fr.rgb.size()) ^ (static_cast<uint64_t>(per_frame_max_pixels) << 32);
+                EncodedImage enc;
+                double mms = 0.0;
+                if (!engine.encode_image_rgb(fr, fhash, enc, mms, err, per_frame_max_pixels)) return false;
+                total_media_ms += mms;
+                PromptPiece pp;
+                pp.is_image = true;
+                pp.encoded = std::move(enc);
+                pp.media_hash = fhash;
+                out_pieces.push_back(std::move(pp));
+            }
+        } else if (auto* t = blk.get("text")) {
+            push_text(t->as_str());
+        }
+    }
+    return true;
 }
 
 enum class ReadStatus { OK, BAD_REQUEST, HEADERS_TOO_LARGE, PAYLOAD_TOO_LARGE, CLOSED };
@@ -171,7 +548,49 @@ ReadStatus read_http_request(
         return ReadStatus::PAYLOAD_TOO_LARGE;
     }
 
-    body = raw.substr(hdr_end + 4);
+    std::string rem = raw.substr(hdr_end + 4);
+    if (hdr.chunked) {
+        body.clear();
+        size_t cur = 0;
+        auto ensure_bytes = [&](size_t need) -> bool {
+            while (rem.size() < need) {
+                int n = static_cast<int>(recv(fd, buf, sizeof(buf), 0));
+                if (n <= 0) return false;
+                rem.append(buf, static_cast<size_t>(n));
+                if (rem.size() > max_body_bytes + 65536u) return false;
+            }
+            return true;
+        };
+        while (true) {
+            size_t line_end = rem.find("\r\n", cur);
+            while (line_end == std::string::npos) {
+                int n = static_cast<int>(recv(fd, buf, sizeof(buf), 0));
+                if (n <= 0) { err = "truncated chunked request"; return ReadStatus::BAD_REQUEST; }
+                rem.append(buf, static_cast<size_t>(n));
+                if (rem.size() > max_body_bytes + 65536u) { err = "chunked request too large"; return ReadStatus::PAYLOAD_TOO_LARGE; }
+                line_end = rem.find("\r\n", cur);
+            }
+            std::string sz_hex = rem.substr(cur, line_end - cur);
+            size_t semi = sz_hex.find(';');
+            if (semi != std::string::npos) sz_hex.resize(semi);
+            size_t chunk_len = static_cast<size_t>(std::strtoull(sz_hex.c_str(), nullptr, 16));
+            cur = line_end + 2;
+            if (chunk_len == 0) break;
+            if (body.size() + chunk_len > max_body_bytes) {
+                err = "chunked request body exceeds max_body_bytes";
+                return ReadStatus::PAYLOAD_TOO_LARGE;
+            }
+            if (!ensure_bytes(cur + chunk_len + 2)) {
+                err = "truncated chunked body";
+                return ReadStatus::BAD_REQUEST;
+            }
+            body.append(rem, cur, chunk_len);
+            cur += chunk_len + 2;
+        }
+        return ReadStatus::OK;
+    }
+
+    body = std::move(rem);
     if (hdr.has_content_length) {
         while (body.size() < hdr.content_length) {
             int n = static_cast<int>(recv(fd, buf, sizeof(buf), 0));
@@ -199,7 +618,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         }
     } guard{cli};
 
-    set_socket_timeouts(cli, 30, 60);
+    set_socket_timeouts(cli, 60, 120);
 
     ParsedHttpHeader hdr;
     std::string body, rerr;
@@ -235,13 +654,29 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.5.0\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
+            + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
+            + ",\"vision_gpu\":" + (engine.vision_on_gpu() ? "true" : "false")
+            + ",\"tools\":true"
             + ",\"slots\":" + std::to_string(m.num_slots)
             + ",\"active_requests\":" + std::to_string(m.active_requests)
             + ",\"plan\":\"" + json_escape(engine.plan().summary()) + "\"}";
         send_json_resp(cli, 200, "OK", j);
+        return;
+    }
+
+    if (path == "/props") {
+        const auto m = engine.metrics();
+        std::ostringstream o;
+        o << "{\"model_alias\":\"" << json_escape(cfg.served_model)
+          << "\",\"default_generation_settings\":{\"n_ctx\":" << engine.plan().max_ctx
+          << "},\"total_slots\":" << m.num_slots
+          << ",\"modalities\":{\"vision\":" << (engine.vision_active() ? "true" : "false")
+          << ",\"video\":" << (engine.vision_active() ? "true" : "false")
+          << "}}";
+        send_json_resp(cli, 200, "OK", o.str());
         return;
     }
 
@@ -254,9 +689,11 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.5.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
+          << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
+          << ",\"vision_gpu\":" << (engine.vision_on_gpu() ? "true" : "false")
           << ",\"slots\":" << m.num_slots
           << ",\"active_requests\":" << m.active_requests
           << ",\"failed_requests\":" << m.failed_requests
@@ -279,9 +716,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
     }
 
     if (path == "/v1/models") {
-        const std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.served_model)
-            + "\",\"object\":\"model\",\"owned_by\":\"obsidian\"}]}";
-        send_json_resp(cli, 200, "OK", j);
+        std::ostringstream o;
+        o << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(cfg.served_model)
+          << "\",\"object\":\"model\",\"owned_by\":\"obsidian\",\"context_length\":" << engine.plan().max_ctx
+          << ",\"capabilities\":{\"tools\":true,\"vision\":" << (engine.vision_active() ? "true" : "false")
+          << ",\"video\":" << (engine.vision_active() ? "true" : "false") << "}}]}";
+        send_json_resp(cli, 200, "OK", o.str());
         return;
     }
 
@@ -293,6 +733,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             return;
         }
         std::string sys = req.get("system") ? flatten_content(*req.get("system")) : "";
+        if (auto* tools = req.get("tools")) sys += format_tools_system_block(*tools, req.get("tool_choice"));
         std::vector<std::pair<std::string, std::string>> msgs;
         if (auto* ma = req.get("messages")) {
             for (const auto& m : ma->as_array()) {
@@ -317,20 +758,95 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             return;
         }
 
+        const bool has_tools = (req.get("tools") && req.get("tools")->is_array() && !req.get("tools")->as_array().empty());
         std::string sys = req.get("system") ? flatten_content(*req.get("system")) : "";
-        std::vector<std::pair<std::string, std::string>> msgs;
+
+        // Build structured turns preserving exact multimodal media positions + OpenAI tool calls/responses
+        struct Turn {
+            std::string role;
+            std::vector<PromptPiece> pieces;
+        };
+        std::vector<Turn> turns;
+        double total_media_ms = 0.0;
+        std::string merr;
+
         if (auto* ma = req.get("messages")) {
             for (const auto& m : ma->as_array()) {
                 if (!m.is_object()) continue;
                 std::string role = m.get("role") ? m.get("role")->as_str() : "user";
-                std::string text = m.get("content") ? flatten_content(*m.get("content")) : "";
-                if (role == "system") {
-                    if (!sys.empty()) sys += "\n";
-                    sys += text;
-                } else {
-                    msgs.push_back({role, text});
+                if (role == "system" || role == "developer") {
+                    std::string stext = m.get("content") ? flatten_content(*m.get("content")) : "";
+                    if (!stext.empty()) {
+                        if (!sys.empty()) sys += "\n";
+                        sys += stext;
+                    }
+                    continue;
                 }
+
+                if (role == "tool") {
+                    // Qwen native tool response format: grouped under user turn in <tool_response> tags
+                    std::string tcontent = m.get("content") ? flatten_content(*m.get("content")) : "";
+                    std::string wrapped = "<tool_response>\n" + tcontent + "\n</tool_response>";
+                    if (!turns.empty() && turns.back().role == "user" && !turns.back().pieces.empty() &&
+                        !turns.back().pieces.back().is_image &&
+                        turns.back().pieces.back().text.find("<tool_response>") != std::string::npos) {
+                        turns.back().pieces.back().text += "\n" + wrapped;
+                    } else {
+                        Turn tr;
+                        tr.role = "user";
+                        PromptPiece pp;
+                        pp.is_image = false;
+                        pp.text = std::move(wrapped);
+                        tr.pieces.push_back(std::move(pp));
+                        turns.push_back(std::move(tr));
+                    }
+                    continue;
+                }
+
+                Turn tr;
+                tr.role = role;
+                if (auto* c = m.get("content")) {
+                    if (!append_content_pieces(*c, engine, tr.pieces, total_media_ms, merr)) {
+                        send_json_resp(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(merr) + "\"}}");
+                        return;
+                    }
+                }
+                // Reconstruct OpenAI assistant tool_calls into exact Qwen <tool_call> tags for multi-turn prefix reuse
+                if (role == "assistant") {
+                    if (auto* tcs = m.get("tool_calls"); tcs && tcs->is_array()) {
+                        std::string tc_text;
+                        for (const auto& tc : tcs->as_array()) {
+                            if (!tc.is_object()) continue;
+                            const JsonValue* fn = tc.get("function");
+                            if (!fn || !fn->is_object()) continue;
+                            const std::string fname = fn->get("name") ? fn->get("name")->as_str() : "";
+                            std::string fargs = "{}";
+                            if (auto* fa = fn->get("arguments")) {
+                                if (fa->is_string() && !fa->as_str().empty()) fargs = fa->as_str();
+                                else if (!fa->is_null()) fargs = json_stringify(*fa);
+                            }
+                            if (!tc_text.empty()) tc_text += "\n";
+                            tc_text += "<tool_call>\n{\"name\":\"" + json_escape(fname) + "\",\"arguments\":" + fargs + "}\n</tool_call>";
+                        }
+                        if (!tc_text.empty()) {
+                            if (!tr.pieces.empty() && !tr.pieces.back().is_image) {
+                                if (!tr.pieces.back().text.empty()) tr.pieces.back().text += "\n";
+                                tr.pieces.back().text += tc_text;
+                            } else {
+                                PromptPiece pp;
+                                pp.is_image = false;
+                                pp.text = std::move(tc_text);
+                                tr.pieces.push_back(std::move(pp));
+                            }
+                        }
+                    }
+                }
+                turns.push_back(std::move(tr));
             }
+        }
+
+        if (has_tools) {
+            sys += format_tools_system_block(*req.get("tools"), req.get("tool_choice"));
         }
 
         SamplingParams sp;
@@ -361,10 +877,55 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             if (re->as_str() == "none") think = false;
             else think = true;
         }
+        if (auto* ctk = req.get("chat_template_kwargs"); ctk && ctk->is_object()) {
+            if (auto* et = ctk->get("enable_thinking")) think = et->as_bool(think);
+        }
         const bool stream = req.get("stream") && req.get("stream")->as_bool(false);
+        bool include_usage = false;
+        if (auto* so = req.get("stream_options"); so && so->is_object()) {
+            if (auto* iu = so->get("include_usage")) include_usage = iu->as_bool(false);
+        }
 
-        const std::string prompt = engine.tokenizer().format_chat(sys, msgs, true, think);
-        const auto ids = engine.tokenizer().encode(prompt, true);
+        // Tokenize prompt with exact token-position alignment for any visual spans
+        const auto& tok = engine.tokenizer();
+        const auto vis_start_ids = tok.encode("<|vision_start|>", true);
+        const auto vis_end_ids   = tok.encode("<|vision_end|>", true);
+        const auto img_pad_ids   = tok.encode("<|image_pad|>", true);
+        const int32_t vis_start_id = vis_start_ids.empty() ? 248053 : vis_start_ids[0];
+        const int32_t vis_end_id   = vis_end_ids.empty()   ? 248054 : vis_end_ids[0];
+        const int32_t img_pad_id   = img_pad_ids.empty()   ? 248056 : img_pad_ids[0];
+
+        std::vector<int32_t> ids;
+        std::vector<VisualEmbedSpan> visual_spans;
+        auto append_text_tokens = [&](const std::string& s) {
+            if (s.empty()) return;
+            auto seg = tok.encode(s, true);
+            ids.insert(ids.end(), seg.begin(), seg.end());
+        };
+
+        if (!sys.empty()) {
+            append_text_tokens("<|im_start|>system\n" + sys + "<|im_end|>\n");
+        }
+        for (const auto& tr : turns) {
+            append_text_tokens("<|im_start|>" + tr.role + "\n");
+            for (const auto& p : tr.pieces) {
+                if (!p.is_image) {
+                    append_text_tokens(p.text);
+                } else {
+                    ids.push_back(vis_start_id);
+                    VisualEmbedSpan span;
+                    span.token_pos  = static_cast<int>(ids.size());
+                    span.n_tokens   = p.encoded.n_tokens;
+                    span.embeddings = p.encoded.embeddings.data();
+                    span.media_hash = p.media_hash;
+                    visual_spans.push_back(span);
+                    ids.insert(ids.end(), static_cast<size_t>(p.encoded.n_tokens), img_pad_id);
+                    ids.push_back(vis_end_id);
+                }
+            }
+            append_text_tokens("<|im_end|>\n");
+        }
+        append_text_tokens(think ? "<|im_start|>assistant\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
 
         if (static_cast<int>(ids.size()) >= engine.plan().max_ctx) {
             send_json_resp(cli, 400, "Bad Request",
@@ -372,6 +933,10 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                            + " tokens) exceeds context window (" + std::to_string(engine.plan().max_ctx) + ")\"}}");
             return;
         }
+
+        const int64_t created_ts = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const std::string cmpl_id = "chatcmpl-obs-" + std::to_string(g_call_seq.fetch_add(1, std::memory_order_relaxed));
 
         GenerateResult res;
         std::string gerr;
@@ -381,6 +946,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             int block_idx = 0;
             bool block_open = false;
             bool in_think = false;
+            bool sent_role = false;
+            bool in_tool_call = false;
+            std::string pending_buf;
+            std::string tool_buf;
+            int emitted_tool_calls = 0;
+
             if (is_anthropic) {
                 send_str(cli,
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_obsidian\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
@@ -408,8 +979,58 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 block_open = false;
                 block_idx++;
             };
+            auto send_openai_delta = [&](const std::string& delta_fields) -> bool {
+                std::ostringstream o;
+                o << "data: {\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                  << created_ts << ",\"model\":\"" << json_escape(cfg.served_model)
+                  << "\",\"choices\":[{\"index\":0,\"delta\":{";
+                if (!sent_role) {
+                    o << "\"role\":\"assistant\"";
+                    if (!delta_fields.empty()) o << ",";
+                    sent_role = true;
+                }
+                o << delta_fields << "},\"finish_reason\":null}]}\n\n";
+                return send_str(cli, o.str());
+            };
+            auto emit_visible_text = [&](const std::string& txt) -> bool {
+                if (txt.empty()) return true;
+                if (is_anthropic) {
+                    ensure_block("text");
+                    return send_str(cli,
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                        + std::to_string(block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\""
+                        + json_escape(txt) + "\"}}\n\n");
+                }
+                return send_openai_delta("\"content\":\"" + json_escape(txt) + "\"");
+            };
+            auto emit_tool_call_sse = [&](const ParsedToolCall& tc) -> bool {
+                if (is_anthropic) {
+                    close_block();
+                    std::ostringstream o;
+                    o << "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                      << block_idx << ",\"content_block\":{\"type\":\"tool_use\",\"id\":\""
+                      << json_escape(tc.id) << "\",\"name\":\"" << json_escape(tc.name) << "\",\"input\":{}}}\n\n"
+                      << "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                      << block_idx << ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\""
+                      << json_escape(tc.arguments_json) << "\"}}\n\n"
+                      << "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+                      << block_idx << "}\n\n";
+                    block_idx++;
+                    emitted_tool_calls++;
+                    return send_str(cli, o.str());
+                }
+                const int idx = emitted_tool_calls++;
+                std::ostringstream d;
+                d << "\"tool_calls\":[{\"index\":" << idx << ",\"id\":\"" << json_escape(tc.id)
+                  << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tc.name)
+                  << "\",\"arguments\":\"" << json_escape(tc.arguments_json) << "\"}}]";
+                return send_openai_delta(d.str());
+            };
 
-            const bool ok = engine.generate(ids, sp, [&](int32_t, const std::string& piece) -> bool {
+            static const std::string kOpenTag = "<tool_call>";
+            static const std::string kCloseTag = "</tool_call>";
+
+            const bool ok = engine.generate_multimodal(ids, visual_spans, sp, [&](int32_t, const std::string& piece) -> bool {
                 if (g_shutdown_requested.load(std::memory_order_relaxed)) return false;
                 if (piece == "<think>") {
                     in_think = true;
@@ -429,22 +1050,66 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                             + std::to_string(block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""
                             + json_escape(piece) + "\"}}\n\n");
                     }
-                    return send_str(cli,
-                        "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                        + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\""
-                        + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n");
+                    return send_openai_delta("\"reasoning_content\":\"" + json_escape(piece) + "\"");
                 }
-                if (is_anthropic) {
-                    ensure_block("text");
-                    return send_str(cli,
-                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
-                        + std::to_string(block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\""
-                        + json_escape(piece) + "\"}}\n\n");
+
+                // Intercept <tool_call>...</tool_call> cleanly even if split across tokens
+                if (!in_tool_call) {
+                    pending_buf += piece;
+                    while (true) {
+                        const size_t open = pending_buf.find(kOpenTag);
+                        if (open != std::string::npos) {
+                            if (open > 0) {
+                                if (!emit_visible_text(pending_buf.substr(0, open))) return false;
+                            }
+                            tool_buf = pending_buf.substr(open + kOpenTag.size());
+                            pending_buf.clear();
+                            in_tool_call = true;
+                            const size_t close = tool_buf.find(kCloseTag);
+                            if (close != std::string::npos) {
+                                ParsedToolCall tc;
+                                if (parse_single_tool_call_body(tool_buf.substr(0, close), tc)) {
+                                    if (!emit_tool_call_sse(tc)) return false;
+                                }
+                                pending_buf = tool_buf.substr(close + kCloseTag.size());
+                                tool_buf.clear();
+                                in_tool_call = false;
+                                continue;
+                            }
+                            break;
+                        }
+                        // Hold back only a trailing prefix that could start "<tool_call>"
+                        size_t hold = 0;
+                        const size_t max_check = std::min(pending_buf.size(), kOpenTag.size() - 1);
+                        for (size_t k = max_check; k >= 1; --k) {
+                            if (pending_buf.compare(pending_buf.size() - k, k, kOpenTag, 0, k) == 0) {
+                                hold = k;
+                                break;
+                            }
+                        }
+                        const size_t flush_n = pending_buf.size() - hold;
+                        if (flush_n > 0) {
+                            if (!emit_visible_text(pending_buf.substr(0, flush_n))) return false;
+                            pending_buf.erase(0, flush_n);
+                        }
+                        break;
+                    }
+                    return true;
+                } else {
+                    tool_buf += piece;
+                    const size_t close = tool_buf.find(kCloseTag);
+                    if (close != std::string::npos) {
+                        ParsedToolCall tc;
+                        if (parse_single_tool_call_body(tool_buf.substr(0, close), tc)) {
+                            if (!emit_tool_call_sse(tc)) return false;
+                        }
+                        std::string rest = tool_buf.substr(close + kCloseTag.size());
+                        tool_buf.clear();
+                        in_tool_call = false;
+                        if (!rest.empty()) pending_buf += rest;
+                    }
+                    return true;
                 }
-                return send_str(cli,
-                    "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                    + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
-                    + json_escape(piece) + "\"},\"finish_reason\":null}]}\n\n");
             }, res, gerr);
 
             if (!ok) {
@@ -457,24 +1122,53 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 return;
             }
 
+            // Flush any held partial text or unclosed trailing tool_call
+            if (in_tool_call && !tool_buf.empty()) {
+                ParsedToolCall tc;
+                if (parse_single_tool_call_body(tool_buf, tc)) {
+                    emit_tool_call_sse(tc);
+                } else {
+                    emit_visible_text(kOpenTag + tool_buf);
+                }
+            } else if (!pending_buf.empty()) {
+                emit_visible_text(pending_buf);
+            }
+
             if (is_anthropic) {
                 close_block();
+                const std::string a_stop = (emitted_tool_calls > 0) ? "tool_use" : res.stop_reason;
                 send_str(cli, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\""
-                    + res.stop_reason + "\"},\"usage\":{\"output_tokens\":" + std::to_string(res.generated_tokens) + "}}\n\n");
+                    + a_stop + "\"},\"usage\":{\"output_tokens\":" + std::to_string(res.generated_tokens) + "}}\n\n");
                 send_str(cli, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
             } else {
-                send_str(cli,
-                    "data: {\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                    + json_escape(cfg.served_model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
-                    + map_openai_finish_reason(res.stop_reason) + "\"}]}\n\ndata: [DONE]\n\n");
+                const std::string fin = map_openai_finish_reason(res.stop_reason, emitted_tool_calls > 0);
+                std::ostringstream end_chunk;
+                end_chunk << "data: {\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                          << created_ts << ",\"model\":\"" << json_escape(cfg.served_model)
+                          << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << fin << "\"}]}\n\n";
+                if (include_usage) {
+                    end_chunk << "data: {\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                              << created_ts << ",\"model\":\"" << json_escape(cfg.served_model)
+                              << "\",\"choices\":[],\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
+                              << ",\"completion_tokens\":" << res.generated_tokens
+                              << ",\"total_tokens\":" << (res.prompt_tokens + res.generated_tokens)
+                              << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}}\n\n";
+                }
+                end_chunk << "data: [DONE]\n\n";
+                send_str(cli, end_chunk.str());
             }
             return;
         }
 
-        if (!engine.generate(ids, sp, nullptr, res, gerr)) {
+        if (!engine.generate_multimodal(ids, visual_spans, sp, nullptr, res, gerr)) {
             send_json_resp(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}");
             return;
         }
+
+        std::string clean_text;
+        std::vector<ParsedToolCall> tool_calls;
+        extract_tool_calls(res.text, clean_text, tool_calls);
+
         if (is_anthropic) {
             std::ostringstream o;
             o << "{\"id\":\"msg_obsidian\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
@@ -484,11 +1178,20 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 o << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(res.thinking) << "\",\"signature\":\"\"}";
                 need_comma = true;
             }
-            if (!res.text.empty() || !need_comma) {
+            if (!clean_text.empty() || (tool_calls.empty() && !need_comma)) {
                 if (need_comma) o << ",";
-                o << "{\"type\":\"text\",\"text\":\"" << json_escape(res.text) << "\"}";
+                o << "{\"type\":\"text\",\"text\":\"" << json_escape(clean_text) << "\"}";
+                need_comma = true;
             }
-            o << "],\"stop_reason\":\"" << res.stop_reason
+            for (const auto& tc : tool_calls) {
+                if (need_comma) o << ",";
+                o << "{\"type\":\"tool_use\",\"id\":\"" << json_escape(tc.id)
+                  << "\",\"name\":\"" << json_escape(tc.name)
+                  << "\",\"input\":" << tc.arguments_json << "}";
+                need_comma = true;
+            }
+            const std::string a_stop = !tool_calls.empty() ? "tool_use" : res.stop_reason;
+            o << "],\"stop_reason\":\"" << a_stop
               << "\",\"usage\":{\"input_tokens\":" << res.prompt_tokens
               << ",\"output_tokens\":" << res.generated_tokens << "}}";
             send_json_resp(cli, 200, "OK", o.str());
@@ -496,15 +1199,39 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             const double tps = res.decode_ms > 0.0 ? (res.generated_tokens * 1000.0 / res.decode_ms) : 0.0;
             const double pps = res.prefill_ms > 0.0 ? (res.prompt_tokens * 1000.0 / res.prefill_ms) : 0.0;
             std::ostringstream o;
-            o << "{\"id\":\"chatcmpl-obsidian\",\"object\":\"chat.completion\",\"model\":\""
-              << json_escape(cfg.served_model) << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-              << json_escape(res.text) << "\"";
+            o << "{\"id\":\"" << cmpl_id << "\",\"object\":\"chat.completion\",\"created\":" << created_ts
+              << ",\"model\":\"" << json_escape(cfg.served_model)
+              << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":";
+            if (!tool_calls.empty() && clean_text.empty()) {
+                o << "null";
+            } else {
+                o << "\"" << json_escape(clean_text) << "\"";
+            }
             if (!res.thinking.empty()) {
                 o << ",\"reasoning_content\":\"" << json_escape(res.thinking) << "\"";
             }
-            o << "},\"finish_reason\":\"" << map_openai_finish_reason(res.stop_reason) << "\"}],\"usage\":{\"prompt_tokens\":"
-              << res.prompt_tokens << ",\"completion_tokens\":" << res.generated_tokens
-              << "},\"timings\":{\"prompt_per_second\":" << pps << ",\"predicted_per_second\":" << tps
+            if (!tool_calls.empty()) {
+                o << ",\"tool_calls\":[";
+                for (size_t i = 0; i < tool_calls.size(); ++i) {
+                    if (i > 0) o << ",";
+                    o << "{\"id\":\"" << json_escape(tool_calls[i].id)
+                      << "\",\"type\":\"function\",\"function\":{\"name\":\"" << json_escape(tool_calls[i].name)
+                      << "\",\"arguments\":\"" << json_escape(tool_calls[i].arguments_json) << "\"}}";
+                }
+                o << "]";
+            }
+            o << "},\"finish_reason\":\"" << map_openai_finish_reason(res.stop_reason, !tool_calls.empty())
+              << "\"}],\"usage\":{\"prompt_tokens\":" << res.prompt_tokens
+              << ",\"completion_tokens\":" << res.generated_tokens
+              << ",\"total_tokens\":" << (res.prompt_tokens + res.generated_tokens)
+              << ",\"prompt_tokens_details\":{\"cached_tokens\":" << res.cached_tokens << "}}"
+              << ",\"timings\":{\"prompt_n\":" << (res.prompt_tokens - res.cached_tokens)
+              << ",\"prompt_ms\":" << res.prefill_ms
+              << ",\"prompt_per_second\":" << pps
+              << ",\"predicted_n\":" << res.generated_tokens
+              << ",\"predicted_ms\":" << res.decode_ms
+              << ",\"predicted_per_second\":" << tps
+              << ",\"media_ms\":" << total_media_ms
               << ",\"spec_accepted_per_round\":" << res.spec_avg_accepted << "}}";
             send_json_resp(cli, 200, "OK", o.str());
         }
@@ -626,9 +1353,10 @@ bool run_http_server(ObsidianEngine& engine, const ServerConfig& cfg, std::strin
         return false;
     }
 
-    std::printf("[obsidian] Listening on http://%s:%d  (backend=%s, model=%s, dflash2=%s, slots=%d)\n",
+    std::printf("[obsidian] Listening on http://%s:%d  (backend=%s, model=%s, dflash2=%s, vision=%s, tools=on, slots=%d)\n",
                 bind_ip.c_str(), cfg.port, engine.backend().name().c_str(),
                 cfg.served_model.c_str(), engine.dflash2_active() ? "on" : "off",
+                engine.vision_active() ? (engine.vision_on_gpu() ? "gpu" : "cpu") : "off",
                 engine.metrics().num_slots);
     std::fflush(stdout);
 
@@ -638,7 +1366,7 @@ bool run_http_server(ObsidianEngine& engine, const ServerConfig& cfg, std::strin
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(srv, &rfds);
-        timeval tv{0, 250000}; // 250ms poll for prompt SIGINT/SIGTERM exit
+        timeval tv{0, 250000};
 #ifdef _WIN32
         int ready = select(0, &rfds, nullptr, nullptr, &tv);
 #else
@@ -666,7 +1394,6 @@ bool run_http_server(ObsidianEngine& engine, const ServerConfig& cfg, std::strin
     std::fflush(stdout);
     close_sock(srv);
 
-    // Wait briefly for in-flight requests to finish cleanly
     for (int i = 0; i < 40 && g_active_conns.load(std::memory_order_relaxed) > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }

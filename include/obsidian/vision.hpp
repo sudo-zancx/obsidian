@@ -53,6 +53,11 @@ void vision_smart_resize_dims(int src_w, int src_h, int factor, int min_pixels, 
 void vision_patch_pos(int t, int gx, int& py, int& px);
 void vision_axis_taps(int out_n, int i, int& i0, int& i1, float& d);
 bool load_rgb_image_file(const std::string& path, RgbImage& out, std::string& err);
+bool decode_image_memory(const uint8_t* data, size_t size, RgbImage& out, std::string& err);
+bool decode_video_frames_memory(const uint8_t* data, size_t size, int max_frames, float fps, std::vector<RgbImage>& out_frames, std::string& err);
+#ifdef OBSIDIAN_HAS_METAL
+bool obsidian_decode_image_apple(const uint8_t* data, size_t size, RgbImage& out, std::string& err);
+#endif
 
 // Native Qwen3-VL / Qwen4 ViT Vision Encoder reading `vision/mmproj` GGUF from `.basalt` v2
 class VisionEncoder {
@@ -61,6 +66,16 @@ public:
     bool loaded() const { return loaded_; }
     const VisionConfig& config() const { return cfg_; }
     size_t tensor_count() const { return tensors_.size(); }
+
+    // Prepare normalized patch embeddings [Np * embd] and 2D RoPE table [Np * 36 * 2] (shared by CPU & Metal GPU)
+    bool prepare_patches(
+        const RgbImage& img,
+        int max_pixels,
+        std::vector<float>& out_x,
+        std::vector<float>& out_rope,
+        int& out_gx,
+        int& out_gy,
+        std::string& err) const;
 
     // Encode an RGB image into [n_tokens, 2048] projected embeddings ready for language model injection
     bool encode_rgb(const RgbImage& img, EncodedImage& out, std::string& err, int max_pixels = 589824) const;

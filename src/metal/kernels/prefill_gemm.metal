@@ -534,6 +534,27 @@ kernel void embed_q8_0_batched(
     }
 }
 
+// Overwrite R_batch rows with projected float32 multimodal (vision) embeddings where vis_mask[t] != 0
+// Dispatch: grid = (n_embd / 32, T, 1), threadgroup = (32, 1, 1)
+kernel void embed_override_f32_batched(
+    device const float*          vis_embds [[buffer(0)]], // [T, n_embd]
+    device const uchar*          vis_mask  [[buffer(1)]], // [T]
+    device float*                R_batch   [[buffer(2)]], // [T, hc * n_embd]
+    constant BatchedEmbedParams& p         [[buffer(3)]],
+    uint2                        tgid      [[threadgroup_position_in_grid]],
+    uint                         lane      [[thread_index_in_simdgroup]])
+{
+    const uint t = tgid.y;
+    if (t >= p.T || vis_mask[t] == 0u) return;
+    const uint d = tgid.x * 32u + lane;
+    if (d >= p.n_embd) return;
+    const float v = vis_embds[uint64_t(t) * p.n_embd + d];
+    const uint64_t row_base = uint64_t(t) * (p.hc * p.n_embd);
+    for (uint c = 0u; c < p.hc; ++c) {
+        R_batch[row_base + c * p.n_embd + d] = v;
+    }
+}
+
 // Batched HC RMSNorm across [T, hc, n_embd]
 // Dispatch: grid = (hc, T, 1), threadgroup = (256, 1, 1)
 struct BatchedHcParams {

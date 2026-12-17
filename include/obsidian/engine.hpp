@@ -5,13 +5,16 @@
 #include "obsidian/model.hpp"
 #include "obsidian/session_pool.hpp"
 #include "obsidian/tokenizer.hpp"
+#include "obsidian/vision.hpp"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace obsidian {
@@ -78,11 +81,31 @@ public:
     const MemoryPlan&   plan()      const { return plan_; }
     bool dflash2_active() const { return use_dflash2_ && dflash2_.loaded(); }
     bool dflash2_on_gpu() const { return dflash2_gpu_; }
+    bool vision_active()  const { return vision_.loaded(); }
+    bool vision_on_gpu()  const { return vision_gpu_; }
     EngineMetrics metrics() const;
+
+    // Encode an RGB image (with LRU media cache + Metal GPU ViT acceleration)
+    bool encode_image_rgb(
+        const RgbImage& img,
+        uint64_t media_hash,
+        EncodedImage& out,
+        double& out_media_ms,
+        std::string& err,
+        int max_pixels = 589824);
 
     // Token callback receives (token_id, piece_text); return false to cancel generation early
     bool generate(
         const std::vector<int32_t>& prompt_tokens,
+        const SamplingParams& sp,
+        const std::function<bool(int32_t, const std::string&)>& on_token,
+        GenerateResult& out,
+        std::string& err);
+
+    // Multimodal generation with visual embedding spans injected at <|image_pad|> positions
+    bool generate_multimodal(
+        const std::vector<int32_t>& prompt_tokens,
+        const std::vector<VisualEmbedSpan>& visual_spans,
         const SamplingParams& sp,
         const std::function<bool(int32_t, const std::string&)>& on_token,
         GenerateResult& out,
@@ -106,6 +129,10 @@ private:
     Dflash2Drafter dflash2_;
     bool use_dflash2_ = false;
     bool dflash2_gpu_ = false;
+    VisionEncoder vision_;
+    bool vision_gpu_ = false;
+    struct MediaCacheEntry { uint64_t hash = 0; EncodedImage enc; };
+    std::deque<MediaCacheEntry> media_cache_;
     std::unique_ptr<ComputeBackend> backend_;
     SessionPool pool_;
     int dflash2_slot_id_ = -1;

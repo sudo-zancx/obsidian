@@ -11,6 +11,17 @@
 namespace obsidian {
 
 class Dflash2Drafter;
+class VisionEncoder;
+struct RgbImage;
+struct EncodedImage;
+
+// Projected visual embeddings injected into the language model input stream at `token_pos`
+struct VisualEmbedSpan {
+    int token_pos = 0;           // Absolute prompt token index where visual tokens begin
+    int n_tokens = 0;            // Number of consecutive <|image_pad|> tokens replaced
+    const float* embeddings = nullptr; // [n_tokens * n_embd] contiguous float32
+    uint64_t media_hash = 0;     // Content hash for exact KV prefix-cache validation
+};
 
 // Optional capture sink for DFlash2 hidden-state taps (e.g. target_layers = [19,23,27,31,35]).
 // For token index `row`, writes `n_targets` vectors of length `n_embd` at:
@@ -67,6 +78,7 @@ public:
 
     // Batched prompt prefill: processes tokens[0..n-1] starting at pos0; writes final token's logits if non-null.
     // If `taps` is non-null, writes the LAST `min(n_tokens, taps->max_rows)` tokens' taps to `taps->out_taps`.
+    // If `visual_spans` is non-null, overrides token embeddings for positions covered by spans (absolute pos).
     virtual bool forward_prompt(
         SessionHandle& session,
         const int32_t* tokens,
@@ -75,7 +87,9 @@ public:
         float* out_last_logits,
         StepStats* stats,
         std::string& err,
-        const TapCapture* taps = nullptr) = 0;
+        const TapCapture* taps = nullptr,
+        const VisualEmbedSpan* visual_spans = nullptr,
+        int n_visual_spans = 0) = 0;
 
     // Speculative verification pass for `n_tokens` candidate tokens `[anchor, draft_0, ..., draft_{W-2}]`
     // starting at `pos0`.
@@ -107,6 +121,15 @@ public:
         std::vector<int32_t>& /*out_ids*/,
         std::vector<float>& /*out_conf*/,
         std::string& /*err*/) { return false; }
+
+    // Optional GPU-accelerated Vision Encoder hooks (MetalBackend: all 27 ViT layers + merger on GPU!)
+    virtual bool init_vision_gpu(const VisionEncoder& /*ve*/, std::string& /*err*/) { return false; }
+    virtual bool encode_vision_gpu(
+        const VisionEncoder& /*ve*/,
+        const RgbImage& /*img*/,
+        EncodedImage& /*out*/,
+        std::string& /*err*/,
+        int /*max_pixels*/ = 589824) { return false; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);

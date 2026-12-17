@@ -14,6 +14,7 @@ struct SessionSlot {
     int id = 0;
     std::unique_ptr<SessionHandle> handle;
     std::vector<int32_t> cached_tokens;
+    std::vector<std::pair<int, uint64_t>> cached_media; // (token_pos, media_hash)
     uint64_t last_used_seq = 0;
 };
 
@@ -92,20 +93,47 @@ public:
     SessionSlot& slot(int id) { return slots_[static_cast<size_t>(id)]; }
     const SessionSlot& slot(int id) const { return slots_[static_cast<size_t>(id)]; }
 
-    SlotMatch acquire_for_prompt(const std::vector<int32_t>& prompt_tokens) {
+    SlotMatch acquire_for_prompt(
+        const std::vector<int32_t>& prompt_tokens,
+        const std::vector<std::pair<int, uint64_t>>& media_tags = {})
+    {
         std::vector<std::vector<int32_t>> toks;
         std::vector<uint64_t> lru;
         toks.reserve(slots_.size());
         lru.reserve(slots_.size());
         for (const auto& s : slots_) {
-            toks.push_back(s.cached_tokens);
+            // Only allow prefix reuse if every cached media tag in the slot matches the incoming request
+            bool media_ok = true;
+            for (const auto& cm : s.cached_media) {
+                bool found = false;
+                for (const auto& nm : media_tags) {
+                    if (nm.first == cm.first && nm.second == cm.second) { found = true; break; }
+                }
+                if (!found) { media_ok = false; break; }
+            }
+            if (media_ok) {
+                // Also reject if incoming request places a new image inside the slot's cached token range
+                for (const auto& nm : media_tags) {
+                    if (static_cast<size_t>(nm.first) < s.cached_tokens.size()) {
+                        bool found = false;
+                        for (const auto& cm : s.cached_media) {
+                            if (cm.first == nm.first && cm.second == nm.second) { found = true; break; }
+                        }
+                        if (!found) { media_ok = false; break; }
+                    }
+                }
+            }
+            if (media_ok) toks.push_back(s.cached_tokens);
+            else toks.emplace_back();
             lru.push_back(s.last_used_seq);
         }
         SlotMatch m = select_best_slot(toks, lru, prompt_tokens);
         auto& sl = slots_[static_cast<size_t>(m.slot_id)];
-        if (m.needed_reset) {
+        if (m.needed_reset || (m.matched_prefix == 0 && !sl.cached_tokens.empty())) {
             sl.handle->reset();
             sl.cached_tokens.clear();
+            sl.cached_media.clear();
+            m.needed_reset = true;
         }
         sl.last_used_seq = ++seq_counter_;
         return m;
@@ -115,6 +143,7 @@ public:
         for (auto& sl : slots_) {
             if (sl.handle) sl.handle->reset();
             sl.cached_tokens.clear();
+            sl.cached_media.clear();
             sl.last_used_seq = 0;
         }
     }

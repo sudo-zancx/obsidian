@@ -1,9 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #include "obsidian/backend.hpp"
 #include "obsidian/dflash2.hpp"
 #include "obsidian/quant.hpp"
+#include "obsidian/vision.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -208,6 +211,40 @@ struct MoeBucketParams {
     uint32_t T;
     uint32_t k_experts;
     uint32_t n_experts;
+};
+
+// Vision Metal parameter structs (matching vision.metal byte-for-byte)
+struct VitLnParams {
+    uint64_t w_off;
+    uint64_t b_off;
+    uint32_t rows;
+    uint32_t cols;
+    float    eps;
+};
+
+struct VitGemmParams {
+    uint64_t w_off;
+    uint64_t b_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+    uint32_t apply_gelu;
+    uint32_t add_residual;
+};
+
+struct VitAttnParams {
+    uint32_t Np;
+    uint32_t E;
+    uint32_t H;
+    uint32_t D;
+    float    scale;
+};
+
+struct VitRopeParams {
+    uint32_t Np;
+    uint32_t E;
+    uint32_t H;
+    uint32_t D;
 };
 
 // DFlash2 GPU Metal parameter structs (matching dflash2.metal byte-for-byte)
@@ -430,6 +467,8 @@ struct MetalSession : public SessionHandle {
 
     // Batched scratch buffers (sized for up to kMaxBatch = 32 tokens)
     id<MTLBuffer> tok_ids_b = nil;
+    id<MTLBuffer> vis_embds = nil; // [kMaxBatch * n_embd * 4]
+    id<MTLBuffer> vis_mask  = nil; // [kMaxBatch]
     id<MTLBuffer> R = nil, xn = nil, hc_lo = nil, hc_gate = nil, mixed = nil, block_out = nil, inject = nil;
     id<MTLBuffer> ple_emb = nil, ple_key = nil, ple_val = nil, ple_gated = nil, ple_norm = nil;
     id<MTLBuffer> qkv = nil, h_gdn = nil, z_gdn = nil, y_gdn = nil, gdn_gate = nil, gdn_beta = nil;
@@ -486,6 +525,8 @@ struct MetalSession : public SessionHandle {
         replay_ple_norm = alloc_shared(dev, 8ull * HCD * 4, "replay_ple_norm");
 
         tok_ids_b = alloc_shared(dev, B * 4, "tok_ids_b");
+        vis_embds = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_embd) * 4, "vis_embds");
+        vis_mask  = alloc_shared(dev, B, "vis_mask");
         R         = alloc_shared(dev, B * HCD * 4, "R");
         xn        = alloc_shared(dev, B * HCD * 4, "xn");
         hc_lo     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.hc_lr) * 4, "hc_lo");
@@ -732,6 +773,11 @@ public:
             if (!make_pso("gemm_fp8_t8",                  pso_gemm_fp8_t8_))  return false;
             if (!make_pso("gemm_bf16_t8",                 pso_gemm_bf16_t8_)) return false;
             if (!make_pso("embed_q8_0_batched",           pso_embed_b_))      return false;
+            if (!make_pso("embed_override_f32_batched",   pso_embed_vis_))    return false;
+            if (!make_pso("vit_layernorm_f32",            pso_vit_ln_))       return false;
+            if (!make_pso("vit_gemm_bf16_bias_mma",       pso_vit_gemm_))     return false;
+            if (!make_pso("vit_attn_bidirectional",       pso_vit_attn_))     return false;
+            if (!make_pso("vit_split_qkv_rope",           pso_vit_rope_))     return false;
             if (!make_pso("hc_rms_norm_batched",          pso_hc_norm_b_))    return false;
             if (!make_pso("hc_pre_gated_mix_batched",     pso_hc_mix_b_))     return false;
             if (!make_pso("hc_gr_write_batched",          pso_hc_write_b_))   return false;
@@ -807,7 +853,9 @@ public:
         bool save_replay_inputs,
         float* out_logits,
         const TapCapture* taps,
-        std::string& err)
+        std::string& err,
+        const VisualEmbedSpan* visual_spans = nullptr,
+        int n_visual_spans = 0)
     {
         @autoreleasepool {
             const auto& cfg = model_->config();
@@ -1050,6 +1098,28 @@ public:
                 }
             };
 
+            // Populate visual embedding override mask/payload if any token in [pos0, pos0+T) is visual
+            bool has_visual_override = false;
+            if (visual_spans && n_visual_spans > 0) {
+                uint8_t* vmask = static_cast<uint8_t*>(s.vis_mask.contents);
+                float* vemb = static_cast<float*>(s.vis_embds.contents);
+                std::memset(vmask, 0, static_cast<size_t>(T));
+                for (int t = 0; t < T; ++t) {
+                    const int abs_pos = pos0 + t;
+                    for (int si = 0; si < n_visual_spans; ++si) {
+                        const auto& vs = visual_spans[si];
+                        if (abs_pos >= vs.token_pos && abs_pos < vs.token_pos + vs.n_tokens && vs.embeddings) {
+                            vmask[t] = 1;
+                            std::memcpy(vemb + static_cast<size_t>(t) * H,
+                                        vs.embeddings + static_cast<size_t>(abs_pos - vs.token_pos) * H,
+                                        static_cast<size_t>(H) * sizeof(float));
+                            has_visual_override = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
             // 1. Embedding gather + broadcast across T tokens
             if (T == 1) {
                 EmbedParams ep{uint32_t(tokens[0]), H, HC};
@@ -1064,6 +1134,14 @@ public:
                 [enc setBuffer:s.R         offset:0 atIndex:2];
                 [enc setBytes:&ep length:sizeof(ep) atIndex:3];
                 dispatch(pso_embed_b_, MTLSizeMake(H / 32, T, 1), MTLSizeMake(32, 1, 1));
+            }
+            if (has_visual_override) {
+                BatchedEmbedParams ep{uint32_t(T), H, HC};
+                [enc setBuffer:s.vis_embds offset:0 atIndex:0];
+                [enc setBuffer:s.vis_mask  offset:0 atIndex:1];
+                [enc setBuffer:s.R         offset:0 atIndex:2];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                dispatch(pso_embed_vis_, MTLSizeMake(H / 32, T, 1), MTLSizeMake(32, 1, 1));
             }
             prof_flush(t_embed);
 
@@ -1505,7 +1583,9 @@ public:
         float* out_last_logits,
         StepStats* stats,
         std::string& err,
-        const TapCapture* taps = nullptr) override
+        const TapCapture* taps = nullptr,
+        const VisualEmbedSpan* visual_spans = nullptr,
+        int n_visual_spans = 0) override
     {
         const auto t0 = Clock::now();
         auto& s = static_cast<MetalSession&>(handle);
@@ -1531,7 +1611,8 @@ public:
                 tap_ptr = &ct;
             }
             if (!forward_batch_internal(s, tokens + i, chunk, pos0 + i, false, is_last && (out_last_logits != nullptr),
-                                        false, is_last ? out_last_logits : nullptr, tap_ptr, err)) {
+                                        false, is_last ? out_last_logits : nullptr, tap_ptr, err,
+                                        visual_spans, n_visual_spans)) {
                 return false;
             }
             if (tap_ptr) {
@@ -2133,6 +2214,193 @@ public:
         }
     }
 
+    // ========================================================================
+    // GPU-Accelerated Vision Encoder (27 ViT layers + 2x2 Merger in ONE CB!)
+    // ========================================================================
+    bool init_vision_gpu(const VisionEncoder& ve, std::string& err) override {
+        @autoreleasepool {
+            if (!ve.loaded() || !ve.mmproj_base() || ve.mmproj_bytes() == 0) {
+                err = "vision GPU: encoder not loaded";
+                return false;
+            }
+            const uint8_t* mbase = model_->file().mmap_base();
+            uint64_t avail = ve.mmproj_bytes();
+            if (mbase && ve.mmproj_base() >= mbase) {
+                const uint64_t off = static_cast<uint64_t>(ve.mmproj_base() - mbase);
+                if (off < model_->file().file_size()) avail = model_->file().file_size() - off;
+            }
+            buf_mmproj_ = wrap_or_copy(dev_, ve.mmproj_base(), ve.mmproj_bytes(), avail, "vision_mmproj");
+            if (!buf_mmproj_) {
+                err = "vision GPU: failed to wrap mmproj weights";
+                return false;
+            }
+            std::printf("[obsidian-metal] Vision GPU active (%.1f MiB zero-copy mmproj, simdgroup_matrix BF16 ViT)\n",
+                        static_cast<double>(ve.mmproj_bytes()) / double(1ull << 20));
+            std::fflush(stdout);
+            return true;
+        }
+    }
+
+    bool encode_vision_gpu(
+        const VisionEncoder& ve,
+        const RgbImage& img,
+        EncodedImage& out,
+        std::string& err,
+        int max_pixels = 589824) override
+    {
+        @autoreleasepool {
+            if (!buf_mmproj_) {
+                if (!init_vision_gpu(ve, err)) return false;
+            }
+            std::vector<float> x_host, rope_host;
+            int gx = 0, gy = 0;
+            if (!ve.prepare_patches(img, max_pixels, x_host, rope_host, gx, gy, err)) return false;
+
+            const auto& vc = ve.config();
+            const int M = vc.merge_size;
+            const int Np = gx * gy;
+            const int E = vc.embd;
+            const int H = vc.heads;
+            const int D = E / H;
+            const int n_merged = Np / (M * M);
+            const int merge_dim = E * M * M;
+
+            // Ensure scratch buffers fit Np patches
+            if (Np > vit_cap_patches_) {
+                const uint64_t np64 = static_cast<uint64_t>(Np);
+                const uint64_t nm64 = static_cast<uint64_t>(std::max(1, n_merged));
+                vit_x_       = alloc_shared(dev_, np64 * E * 4, "vit_x");
+                vit_ln_      = alloc_shared(dev_, np64 * E * 4, "vit_ln");
+                vit_qkv_     = alloc_shared(dev_, np64 * 3 * E * 4, "vit_qkv");
+                vit_Q_       = alloc_shared(dev_, np64 * E * 4, "vit_Q");
+                vit_K_       = alloc_shared(dev_, np64 * E * 4, "vit_K");
+                vit_V_       = alloc_shared(dev_, np64 * E * 4, "vit_V");
+                vit_attn_    = alloc_shared(dev_, np64 * E * 4, "vit_attn");
+                vit_ffn_     = alloc_shared(dev_, np64 * vc.ffn * 4, "vit_ffn");
+                vit_rope_    = alloc_shared(dev_, np64 * 72 * 4, "vit_rope");
+                vit_mm_mid_  = alloc_shared(dev_, nm64 * merge_dim * 4, "vit_mm_mid");
+                vit_mm_out_  = alloc_shared(dev_, nm64 * vc.proj_dim * 4, "vit_mm_out");
+                if (!vit_x_ || !vit_ln_ || !vit_qkv_ || !vit_Q_ || !vit_K_ || !vit_V_ ||
+                    !vit_attn_ || !vit_ffn_ || !vit_rope_ || !vit_mm_mid_ || !vit_mm_out_) {
+                    vit_cap_patches_ = 0;
+                    err = "vision GPU: failed to allocate ViT scratch buffers";
+                    return false;
+                }
+                vit_cap_patches_ = Np;
+            }
+
+            std::memcpy(vit_x_.contents, x_host.data(), x_host.size() * sizeof(float));
+            std::memcpy(vit_rope_.contents, rope_host.data(), rope_host.size() * sizeof(float));
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!cb || !enc) { err = "vision GPU: command buffer failed"; return false; }
+
+            auto disp_ln = [&](const VisionTensorRef* w, const VisionTensorRef* b, id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t rows, uint32_t cols) {
+                VitLnParams p{w->section_off, b->section_off, rows, cols, vc.eps};
+                [enc setComputePipelineState:pso_vit_ln_];
+                [enc setBuffer:src         offset:0 atIndex:0];
+                [enc setBuffer:buf_mmproj_ offset:0 atIndex:1];
+                [enc setBuffer:dst         offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+            auto disp_gemm = [&](const VisionTensorRef* w, const VisionTensorRef* b, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t T, uint32_t K, uint32_t N, uint32_t gelu, uint32_t res) {
+                VitGemmParams p{w->section_off, b->section_off, T, K, N, gelu, res};
+                [enc setComputePipelineState:pso_vit_gemm_];
+                [enc setBuffer:buf_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:X           offset:0 atIndex:1];
+                [enc setBuffer:Y           offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+
+            const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+            for (int l = 0; l < vc.layers; ++l) {
+                const std::string pfx = "v.blk." + std::to_string(l) + ".";
+                const auto* ln1w = ve.find_tensor(pfx + "ln1.weight");
+                const auto* ln1b = ve.find_tensor(pfx + "ln1.bias");
+                const auto* qkvw = ve.find_tensor(pfx + "attn_qkv.weight");
+                const auto* qkvb = ve.find_tensor(pfx + "attn_qkv.bias");
+                const auto* aow  = ve.find_tensor(pfx + "attn_out.weight");
+                const auto* aob  = ve.find_tensor(pfx + "attn_out.bias");
+                const auto* ln2w = ve.find_tensor(pfx + "ln2.weight");
+                const auto* ln2b = ve.find_tensor(pfx + "ln2.bias");
+                const auto* fuw  = ve.find_tensor(pfx + "ffn_up.weight");
+                const auto* fub  = ve.find_tensor(pfx + "ffn_up.bias");
+                const auto* fdw  = ve.find_tensor(pfx + "ffn_down.weight");
+                const auto* fdb  = ve.find_tensor(pfx + "ffn_down.bias");
+                if (!ln1w || !ln1b || !qkvw || !qkvb || !aow || !aob || !ln2w || !ln2b || !fuw || !fub || !fdw || !fdb) {
+                    [enc endEncoding];
+                    err = "vision GPU: missing tensor at layer " + std::to_string(l);
+                    return false;
+                }
+
+                disp_ln(ln1w, ln1b, vit_x_, vit_ln_, uint32_t(Np), uint32_t(E));
+                disp_gemm(qkvw, qkvb, vit_ln_, vit_qkv_, uint32_t(Np), uint32_t(E), uint32_t(3 * E), 0u, 0u);
+
+                {
+                    VitRopeParams rp{uint32_t(Np), uint32_t(E), uint32_t(H), uint32_t(D)};
+                    [enc setComputePipelineState:pso_vit_rope_];
+                    [enc setBuffer:vit_qkv_  offset:0 atIndex:0];
+                    [enc setBuffer:vit_rope_ offset:0 atIndex:1];
+                    [enc setBuffer:vit_Q_    offset:0 atIndex:2];
+                    [enc setBuffer:vit_K_    offset:0 atIndex:3];
+                    [enc setBuffer:vit_V_    offset:0 atIndex:4];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, Np, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                {
+                    VitAttnParams ap{uint32_t(Np), uint32_t(E), uint32_t(H), uint32_t(D), attn_scale};
+                    [enc setComputePipelineState:pso_vit_attn_];
+                    [enc setBuffer:vit_Q_    offset:0 atIndex:0];
+                    [enc setBuffer:vit_K_    offset:0 atIndex:1];
+                    [enc setBuffer:vit_V_    offset:0 atIndex:2];
+                    [enc setBuffer:vit_attn_ offset:0 atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, Np, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+
+                disp_gemm(aow, aob, vit_attn_, vit_x_, uint32_t(Np), uint32_t(E), uint32_t(E), 0u, 1u);
+                disp_ln(ln2w, ln2b, vit_x_, vit_ln_, uint32_t(Np), uint32_t(E));
+                disp_gemm(fuw, fub, vit_ln_, vit_ffn_, uint32_t(Np), uint32_t(E), uint32_t(vc.ffn), 1u, 0u);
+                disp_gemm(fdw, fdb, vit_ffn_, vit_x_, uint32_t(Np), uint32_t(vc.ffn), uint32_t(E), 0u, 1u);
+            }
+
+            const auto* plnw = ve.find_tensor("v.post_ln.weight");
+            const auto* plnb = ve.find_tensor("v.post_ln.bias");
+            const auto* mm0w = ve.find_tensor("mm.0.weight");
+            const auto* mm0b = ve.find_tensor("mm.0.bias");
+            const auto* mm2w = ve.find_tensor("mm.2.weight");
+            const auto* mm2b = ve.find_tensor("mm.2.bias");
+            if (!plnw || !plnb || !mm0w || !mm0b || !mm2w || !mm2b) {
+                [enc endEncoding];
+                err = "vision GPU: missing merger tensors";
+                return false;
+            }
+            disp_ln(plnw, plnb, vit_x_, vit_ln_, uint32_t(Np), uint32_t(E));
+            disp_gemm(mm0w, mm0b, vit_ln_, vit_mm_mid_, uint32_t(n_merged), uint32_t(merge_dim), uint32_t(merge_dim), 1u, 0u);
+            disp_gemm(mm2w, mm2b, vit_mm_mid_, vit_mm_out_, uint32_t(n_merged), uint32_t(merge_dim), uint32_t(vc.proj_dim), 0u, 0u);
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                err = "vision GPU command buffer error: " + std::string(cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+                return false;
+            }
+
+            out.grid_w = gx;
+            out.grid_h = gy;
+            out.merge_w = gx / M;
+            out.merge_h = gy / M;
+            out.n_tokens = n_merged;
+            out.embeddings.resize(static_cast<size_t>(n_merged) * static_cast<size_t>(vc.proj_dim));
+            std::memcpy(out.embeddings.data(), vit_mm_out_.contents, out.embeddings.size() * sizeof(float));
+            return true;
+        }
+    }
+
 private:
     Qwen4Model* model_ = nullptr;
     id<MTLDevice> dev_ = nil;
@@ -2189,6 +2457,19 @@ private:
     id<MTLComputePipelineState> pso_gemm_fp8_t8_ = nil;
     id<MTLComputePipelineState> pso_gemm_bf16_t8_ = nil;
     id<MTLComputePipelineState> pso_embed_b_ = nil;
+    id<MTLComputePipelineState> pso_embed_vis_ = nil;
+    id<MTLComputePipelineState> pso_vit_ln_ = nil;
+    id<MTLComputePipelineState> pso_vit_gemm_ = nil;
+    id<MTLComputePipelineState> pso_vit_attn_ = nil;
+    id<MTLComputePipelineState> pso_vit_rope_ = nil;
+
+    // GPU Vision Encoder buffers (zero-copy mmproj + reusable scratch)
+    id<MTLBuffer> buf_mmproj_ = nil;
+    int vit_cap_patches_ = 0;
+    id<MTLBuffer> vit_x_ = nil, vit_ln_ = nil, vit_qkv_ = nil;
+    id<MTLBuffer> vit_Q_ = nil, vit_K_ = nil, vit_V_ = nil;
+    id<MTLBuffer> vit_attn_ = nil, vit_ffn_ = nil, vit_rope_ = nil;
+    id<MTLBuffer> vit_mm_mid_ = nil, vit_mm_out_ = nil;
     id<MTLComputePipelineState> pso_hc_norm_b_ = nil;
     id<MTLComputePipelineState> pso_hc_mix_b_ = nil;
     id<MTLComputePipelineState> pso_hc_write_b_ = nil;
@@ -2236,6 +2517,55 @@ private:
 
 std::unique_ptr<ComputeBackend> create_metal_backend() {
     return std::make_unique<MetalBackend>();
+}
+
+bool obsidian_decode_image_apple(const uint8_t* data, size_t size, RgbImage& out, std::string& err) {
+    @autoreleasepool {
+        if (!data || size == 0) { err = "vision: empty image data"; return false; }
+        CFDataRef cfdata = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data, static_cast<CFIndex>(size), kCFAllocatorNull);
+        if (!cfdata) { err = "vision: CFDataCreate failed"; return false; }
+        CGImageSourceRef src = CGImageSourceCreateWithData(cfdata, nullptr);
+        CFRelease(cfdata);
+        if (!src) { err = "vision: ImageIO could not recognize image format"; return false; }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+        CFRelease(src);
+        if (!img) { err = "vision: ImageIO failed to decode image frame"; return false; }
+
+        const size_t w = CGImageGetWidth(img);
+        const size_t h = CGImageGetHeight(img);
+        if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+            CGImageRelease(img);
+            err = "vision: invalid image dimensions";
+            return false;
+        }
+        std::vector<uint8_t> rgba(w * h * 4u, 0);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            rgba.data(), w, h, 8, w * 4u, cs,
+            static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(img);
+            err = "vision: CGBitmapContextCreate failed";
+            return false;
+        }
+        // Fill white background before drawing so transparent PNGs render cleanly
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)));
+        CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+
+        out.width = static_cast<int>(w);
+        out.height = static_cast<int>(h);
+        out.rgb.resize(w * h * 3u);
+        for (size_t i = 0, n = w * h; i < n; ++i) {
+            out.rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            out.rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            out.rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        return true;
+    }
 }
 
 void print_metal_doctor_report() {

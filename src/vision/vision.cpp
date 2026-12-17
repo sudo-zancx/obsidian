@@ -4,12 +4,17 @@
 #include "obsidian/simd_dot.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <thread>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace obsidian {
 
@@ -177,85 +182,154 @@ void vision_axis_taps(int out_n, int i, int& i0, int& i1, float& d) {
     i1 = b;
 }
 
-bool load_rgb_image_file(const std::string& path, RgbImage& out, std::string& err) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) { err = "vision: failed to open image " + path; return false; }
-    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (raw.size() < 16) { err = "vision: image file too small"; return false; }
+bool decode_image_memory(const uint8_t* raw_data, size_t raw_size, RgbImage& out, std::string& err) {
+    if (!raw_data || raw_size < 12) { err = "vision: image buffer too small"; return false; }
 
     // Binary PPM (P6)
-    if (raw[0] == 'P' && raw[1] == '6') {
+    if (raw_data[0] == 'P' && raw_data[1] == '6') {
         size_t pos = 2;
         auto skip_ws = [&]() {
-            while (pos < raw.size()) {
-                if (raw[pos] == '#') { while (pos < raw.size() && raw[pos] != '\n') ++pos; }
-                else if (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n') ++pos;
+            while (pos < raw_size) {
+                if (raw_data[pos] == '#') { while (pos < raw_size && raw_data[pos] != '\n') ++pos; }
+                else if (raw_data[pos] == ' ' || raw_data[pos] == '\t' || raw_data[pos] == '\r' || raw_data[pos] == '\n') ++pos;
                 else break;
             }
         };
         auto read_int = [&]() -> int {
             skip_ws();
             int val = 0;
-            while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
-                val = val * 10 + (raw[pos++] - '0');
+            while (pos < raw_size && raw_data[pos] >= '0' && raw_data[pos] <= '9') {
+                val = val * 10 + (raw_data[pos++] - '0');
             }
             return val;
         };
         const int w = read_int();
         const int h = read_int();
         const int maxv = read_int();
-        if (w <= 0 || h <= 0 || maxv != 255 || pos >= raw.size()) {
+        if (w <= 0 || h <= 0 || maxv != 255 || pos >= raw_size) {
             err = "vision: invalid PPM header";
             return false;
         }
         ++pos; // single whitespace byte after maxval
         const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
-        if (raw.size() - pos < need) { err = "vision: truncated PPM pixels"; return false; }
+        if (raw_size - pos < need) { err = "vision: truncated PPM pixels"; return false; }
         out.width = w;
         out.height = h;
-        out.rgb.assign(raw.begin() + static_cast<std::ptrdiff_t>(pos), raw.begin() + static_cast<std::ptrdiff_t>(pos + need));
+        out.rgb.assign(raw_data + pos, raw_data + pos + need);
         return true;
     }
 
     // Uncompressed 24-bit or 32-bit BMP
-    if (raw[0] == 'B' && raw[1] == 'M' && raw.size() >= 54) {
+    if (raw_data[0] == 'B' && raw_data[1] == 'M' && raw_size >= 54) {
         uint32_t pix_off = 0;
         int32_t w = 0, h = 0;
         uint16_t bpp = 0;
-        std::memcpy(&pix_off, raw.data() + 10, 4);
-        std::memcpy(&w, raw.data() + 18, 4);
-        std::memcpy(&h, raw.data() + 22, 4);
-        std::memcpy(&bpp, raw.data() + 28, 2);
+        std::memcpy(&pix_off, raw_data + 10, 4);
+        std::memcpy(&w, raw_data + 18, 4);
+        std::memcpy(&h, raw_data + 22, 4);
+        std::memcpy(&bpp, raw_data + 28, 2);
         const bool top_down = (h < 0);
         const int ah = std::abs(h);
-        if (w <= 0 || ah <= 0 || (bpp != 24 && bpp != 32)) {
-            err = "vision: only uncompressed 24/32-bit BMP or P6 PPM supported natively";
-            return false;
-        }
-        const size_t bytes_pp = bpp / 8;
-        const size_t stride = ((static_cast<size_t>(w) * bytes_pp + 3u) & ~3u);
-        if (pix_off + stride * static_cast<size_t>(ah) > raw.size()) {
-            err = "vision: truncated BMP pixel data";
-            return false;
-        }
-        out.width = w;
-        out.height = ah;
-        out.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(ah) * 3u);
-        for (int y = 0; y < ah; ++y) {
-            const int src_y = top_down ? y : (ah - 1 - y);
-            const uint8_t* src = raw.data() + pix_off + static_cast<size_t>(src_y) * stride;
-            uint8_t* dst = out.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
-            for (int x = 0; x < w; ++x) {
-                dst[x * 3 + 0] = src[x * bytes_pp + 2]; // R
-                dst[x * 3 + 1] = src[x * bytes_pp + 1]; // G
-                dst[x * 3 + 2] = src[x * bytes_pp + 0]; // B
+        if (w > 0 && ah > 0 && (bpp == 24 || bpp == 32)) {
+            const size_t bytes_pp = bpp / 8;
+            const size_t stride = ((static_cast<size_t>(w) * bytes_pp + 3u) & ~3u);
+            if (pix_off + stride * static_cast<size_t>(ah) <= raw_size) {
+                out.width = w;
+                out.height = ah;
+                out.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(ah) * 3u);
+                for (int y = 0; y < ah; ++y) {
+                    const int src_y = top_down ? y : (ah - 1 - y);
+                    const uint8_t* src = raw_data + pix_off + static_cast<size_t>(src_y) * stride;
+                    uint8_t* dst = out.rgb.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+                    for (int x = 0; x < w; ++x) {
+                        dst[x * 3 + 0] = src[x * bytes_pp + 2]; // R
+                        dst[x * 3 + 1] = src[x * bytes_pp + 1]; // G
+                        dst[x * 3 + 2] = src[x * bytes_pp + 0]; // B
+                    }
+                }
+                return true;
             }
         }
-        return true;
     }
 
-    err = "vision: unsupported image format (provide P6 .ppm or 24/32-bit .bmp)";
+#ifdef OBSIDIAN_HAS_METAL
+    // Hardware-accelerated Apple ImageIO decoder (JPEG, PNG, WebP, HEIC, GIF, TIFF, BMP)
+    if (obsidian_decode_image_apple(raw_data, raw_size, out, err)) {
+        return true;
+    }
     return false;
+#else
+    err = "vision: unsupported image format (provide P6 .ppm or 24/32-bit .bmp on non-Apple platforms)";
+    return false;
+#endif
+}
+
+bool load_rgb_image_file(const std::string& path, RgbImage& out, std::string& err) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) { err = "vision: failed to open image " + path; return false; }
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    return decode_image_memory(raw.data(), raw.size(), out, err);
+}
+
+bool decode_video_frames_memory(const uint8_t* data, size_t size, int max_frames, float fps, std::vector<RgbImage>& out_frames, std::string& err) {
+    out_frames.clear();
+    if (!data || size < 16) { err = "vision: empty video buffer"; return false; }
+#ifdef _WIN32
+    (void)max_frames; (void)fps;
+    err = "vision: video_url decoding requires POSIX/macOS ffmpeg";
+    return false;
+#else
+    static std::atomic<uint64_t> g_vid_seq{0};
+    const uint64_t seq = g_vid_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_dir = "/tmp/obsidian_vid_" + std::to_string(::getpid()) + "_" + std::to_string(seq);
+    const std::string tmp_in  = tmp_dir + "/in.bin";
+    if (std::system(("mkdir -p " + tmp_dir).c_str()) != 0) {
+        err = "vision: failed to create temp video directory";
+        return false;
+    }
+    {
+        std::ofstream ofs(tmp_in, std::ios::binary);
+        if (!ofs) {
+            std::system(("rm -rf " + tmp_dir).c_str());
+            err = "vision: failed to write temp video file";
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    const int n_max = std::clamp(max_frames > 0 ? max_frames : 4, 1, 16);
+    const float f_fps = (fps > 0.05f && fps <= 30.0f) ? fps : 2.0f;
+    char cmd[1024];
+    std::snprintf(
+        cmd, sizeof(cmd),
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ffmpeg -hide_banner -loglevel error -y -i %s -vf \"fps=%.3f\" -frames:v %d -f image2 %s/frame_%%03d.ppm",
+        tmp_in.c_str(), f_fps, n_max, tmp_dir.c_str());
+    int rc = std::system(cmd);
+    if (rc != 0) {
+        // Retry without fps filter for single/short clips
+        std::snprintf(
+            cmd, sizeof(cmd),
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin ffmpeg -hide_banner -loglevel error -y -i %s -frames:v %d -f image2 %s/frame_%%03d.ppm",
+            tmp_in.c_str(), n_max, tmp_dir.c_str());
+        rc = std::system(cmd);
+    }
+    for (int i = 1; i <= n_max; ++i) {
+        char fpath[512];
+        std::snprintf(fpath, sizeof(fpath), "%s/frame_%03d.ppm", tmp_dir.c_str(), i);
+        RgbImage fr;
+        std::string ferr;
+        if (load_rgb_image_file(fpath, fr, ferr)) {
+            out_frames.push_back(std::move(fr));
+        } else {
+            break;
+        }
+    }
+    std::system(("rm -rf " + tmp_dir).c_str());
+    if (out_frames.empty()) {
+        err = "vision: ffmpeg failed to decode any frames from video_url";
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool VisionEncoder::load_from_basalt(const BasaltFile& bf, int n_threads, std::string& err) {
@@ -352,7 +426,15 @@ const VisionTensorRef* VisionEncoder::find_tensor(const std::string& name) const
     return it == tensors_.end() ? nullptr : &it->second;
 }
 
-bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::string& err, int max_pixels) const {
+bool VisionEncoder::prepare_patches(
+    const RgbImage& img,
+    int max_pixels,
+    std::vector<float>& out_x,
+    std::vector<float>& out_rope,
+    int& out_gx,
+    int& out_gy,
+    std::string& err) const
+{
     if (!loaded_) { err = "vision: encoder not loaded"; return false; }
     if (img.width <= 0 || img.height <= 0 || img.rgb.size() < static_cast<size_t>(img.width) * img.height * 3u) {
         err = "vision: invalid RGB image";
@@ -392,8 +474,8 @@ bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::stri
     const int gy = rh / P;
     const int Np = gx * gy;
     const int E = cfg_.embd;
-    const int H = cfg_.heads;
-    const int D = E / H; // 72
+    out_gx = gx;
+    out_gy = gy;
 
     // 1. Patch embedding (merge-order patches) + dual-frame conv + bilinear 48x48 pos_embd
     const auto* pe0 = find_tensor("v.patch_embd.weight");
@@ -402,13 +484,17 @@ bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::stri
     const auto* pos = find_tensor("v.position_embd.weight");
     if (!pe0 || !peb || !pos) { err = "vision: missing patch/position tensors"; return false; }
 
-    const auto* w0 = reinterpret_cast<const uint16_t*>(pe0->data);
-    const auto* w1 = pe1 ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
+    const auto* w0_f = (pe0->type == 0) ? reinterpret_cast<const float*>(pe0->data) : nullptr;
+    const auto* w0_b = (pe0->type == 30) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
+    const auto* w0_h = (pe0->type == 1) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
+    const auto* w1_f = (pe1 && pe1->type == 0) ? reinterpret_cast<const float*>(pe1->data) : nullptr;
+    const auto* w1_b = (pe1 && pe1->type == 30) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
+    const auto* w1_h = (pe1 && pe1->type == 1) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
     const auto* pb = reinterpret_cast<const float*>(peb->data);
     const auto* pos_f = (pos->type == 0) ? reinterpret_cast<const float*>(pos->data) : nullptr;
     const auto* pos_b = (pos->type == 30) ? reinterpret_cast<const uint16_t*>(pos->data) : nullptr;
 
-    std::vector<float> x(static_cast<size_t>(Np) * E, 0.0f);
+    out_x.assign(static_cast<size_t>(Np) * E, 0.0f);
     const int patch_elems = 3 * P * P;
     vis_parallel(Np, n_threads_, [&](int t0, int t1) {
         std::vector<float> patch(static_cast<size_t>(patch_elems));
@@ -429,14 +515,22 @@ bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::stri
             vision_axis_taps(gx, px, x0, x1, fx);
             vision_axis_taps(gy, py, y0, y1, fy);
 
-            float* xt = x.data() + static_cast<size_t>(t) * E;
+            float* xt = out_x.data() + static_cast<size_t>(t) * E;
             for (int e = 0; e < E; ++e) {
-                const uint16_t* row0 = w0 + static_cast<size_t>(e) * patch_elems;
-                const uint16_t* row1 = w1 ? (w1 + static_cast<size_t>(e) * patch_elems) : nullptr;
+                const size_t base_e = static_cast<size_t>(e) * patch_elems;
                 float acc = pb[e];
-                for (int k = 0; k < patch_elems; ++k) {
-                    const float wk = bf16_to_f32(row0[k]) + (row1 ? bf16_to_f32(row1[k]) : 0.0f);
-                    acc += wk * patch[static_cast<size_t>(k)];
+                if (w0_f && w1_f) {
+                    const float* r0 = w0_f + base_e;
+                    const float* r1 = w1_f + base_e;
+                    for (int k = 0; k < patch_elems; ++k) acc += (r0[k] + r1[k]) * patch[static_cast<size_t>(k)];
+                } else {
+                    for (int k = 0; k < patch_elems; ++k) {
+                        float wk = w0_f ? w0_f[base_e + k] : (w0_b ? bf16_to_f32(w0_b[base_e + k]) : f16_to_f32(w0_h[base_e + k]));
+                        if (pe1) {
+                            wk += w1_f ? w1_f[base_e + k] : (w1_b ? bf16_to_f32(w1_b[base_e + k]) : f16_to_f32(w1_h[base_e + k]));
+                        }
+                        acc += wk * patch[static_cast<size_t>(k)];
+                    }
                 }
                 auto load_pos = [&](int r_idx, int c_idx) -> float {
                     const size_t idx = (static_cast<size_t>(r_idx) * 48 + c_idx) * E + e;
@@ -452,7 +546,7 @@ bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::stri
     });
 
     // Precompute 2D RoPE table: [Np, 36, 2]
-    std::vector<float> rope(static_cast<size_t>(Np) * 36 * 2);
+    out_rope.resize(static_cast<size_t>(Np) * 36 * 2);
     const float ts = std::pow(10000.0f, -2.0f / 36.0f);
     for (int t = 0; t < Np; ++t) {
         int py = 0, px = 0;
@@ -460,11 +554,25 @@ bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::stri
         float th = static_cast<float>(py);
         for (int j = 0; j < 36; ++j) {
             if (j == 18) th = static_cast<float>(px);
-            rope[(static_cast<size_t>(t) * 36 + j) * 2 + 0] = std::cos(th);
-            rope[(static_cast<size_t>(t) * 36 + j) * 2 + 1] = std::sin(th);
+            out_rope[(static_cast<size_t>(t) * 36 + j) * 2 + 0] = std::cos(th);
+            out_rope[(static_cast<size_t>(t) * 36 + j) * 2 + 1] = std::sin(th);
             th *= ts;
         }
     }
+    return true;
+}
+
+bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::string& err, int max_pixels) const {
+    std::vector<float> x;
+    std::vector<float> rope;
+    int gx = 0, gy = 0;
+    if (!prepare_patches(img, max_pixels, x, rope, gx, gy, err)) return false;
+
+    const int M = cfg_.merge_size;
+    const int Np = gx * gy;
+    const int E = cfg_.embd;
+    const int H = cfg_.heads;
+    const int D = E / H; // 72
 
     // 2. 27 ViT Transformer layers
     std::vector<float> ln_buf(static_cast<size_t>(Np) * E);

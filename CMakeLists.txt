@@ -55,7 +55,7 @@ if(OBSIDIAN_HAS_METAL)
     add_library(obsidian_metal STATIC src/metal/metal_backend.mm)
     target_include_directories(obsidian_metal PUBLIC include)
     target_compile_options(obsidian_metal PRIVATE -O3 -fobjc-arc -fno-objc-exceptions)
-    target_link_libraries(obsidian_metal PUBLIC obsidian_core "-framework Metal" "-framework Foundation")
+    target_link_libraries(obsidian_metal PUBLIC obsidian_core "-framework Metal" "-framework Foundation" "-framework ImageIO" "-framework CoreGraphics")
 
     set(METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels")
     target_compile_definitions(obsidian_metal PRIVATE OBSIDIAN_METAL_KERNELS_DIR="${METAL_DIR}")

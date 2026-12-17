@@ -39,6 +39,7 @@ struct JsonValue {
 
 bool parse_json(const std::string& text, JsonValue& out, std::string& err);
 std::string json_escape(const std::string& s);
+std::string json_stringify(const JsonValue& v);
 
 // ============================================================================
 // BASALTMF v2 Container Format
