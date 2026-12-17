@@ -73,9 +73,8 @@ kernel void dflash2_gemm_bf16(
     }
 }
 
-// Hardware simdgroup_matrix MMA Q8_0 GEMM for DFlash2 (BM=16, BN=32, BK=32)
-// Dequantizes each BlockQ8_0 ONCE across up to 16 tokens (8x less weight traffic during block-8 draft!)
-// Dispatch: grid = ((N+31)/32, (T+15)/16, 1), threadgroup = (128, 1, 1) (4 simdgroups = 1x4 of 16x8)
+// Hardware simdgroup_matrix MMA Q8_0 GEMM for DFlash2 (BM=16, BN=32, BK=32, vectorized + bank-conflict-free!)
+// Dispatch: grid = ((N+31)/32, (T+15)/16, 1), threadgroup = (128, 1, 1)
 kernel void dflash2_gemm_q8_0_mma(
     device const uchar*        df_base [[buffer(0)]],
     device const float*        X       [[buffer(1)]],
@@ -85,9 +84,9 @@ kernel void dflash2_gemm_q8_0_mma(
     uint                       tid     [[thread_index_in_threadgroup]],
     uint                       sg      [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half  As[16 * 32]; // [16 tokens x 32 K]
-    threadgroup half  Bs[32 * 32]; // [32 K x 32 N]
-    threadgroup float Cs[16 * 32]; // [16 tokens x 32 N]
+    threadgroup half  As[16 * 40];
+    threadgroup half  Bs[32 * 40];
+    threadgroup float Cs[16 * 32];
 
     const uint n0 = tgid.x * 32u;
     const uint t0 = tgid.y * 16u;
@@ -101,34 +100,48 @@ kernel void dflash2_gemm_q8_0_mma(
     const uint64_t row_bytes = uint64_t(nb) * 34u;
     device const uchar* w_base = df_base + p.w_off;
 
+    const uint vr = tid >> 3;         // 0..15
+    const uint vc = (tid & 7u) << 2;  // 0,4,...,28
+
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
         const uint blk_idx = k0 >> 5;
-        for (uint idx = tid; idx < 512u; idx += 128u) {
-            const uint r = idx >> 5;
-            const uint c = idx & 31u;
-            const uint gt = t0 + r;
-            const uint gk = k0 + c;
-            As[idx] = (gt < p.T && gk < p.K) ? half(X[uint64_t(gt) * p.K + gk]) : half(0.0h);
+        const uint gk = k0 + vc;
+        // 128 threads load 16x32 = 128 float4 vectors (1 vector/thread!)
+        {
+            const uint gt = t0 + vr;
+            float4 xv = (gt < p.T && gk + 3u < p.K)
+                ? *((device const float4*)(X + uint64_t(gt) * p.K + gk))
+                : float4(0.0f);
+            As[vr * 40u + vc + 0u] = half(xv.x);
+            As[vr * 40u + vc + 1u] = half(xv.y);
+            As[vr * 40u + vc + 2u] = half(xv.z);
+            As[vr * 40u + vc + 3u] = half(xv.w);
         }
-        for (uint idx = tid; idx < 1024u; idx += 128u) {
-            const uint r = idx >> 5;  // 0..31 output row within tile
-            const uint c = idx & 31u; // 0..31 K lane within BlockQ8_0
+        // 128 threads load 32x32 Q8_0 as 256 char4 vectors (2 vectors/thread!)
+        #pragma unroll
+        for (uint half_r = 0u; half_r < 32u; half_r += 16u) {
+            const uint r = vr + half_r;
             const uint gn = n0 + r;
-            half wv = half(0.0h);
-            if (gn < p.N && (k0 + c) < p.K) {
-                device const BlockQ8_0* blk = (device const BlockQ8_0*)(w_base + uint64_t(gn) * row_bytes + blk_idx * 34u);
-                wv = blk->d * half(blk->qs[c]);
+            half4 wv = half4(0.0h);
+            if (gn < p.N && gk + 3u < p.K) {
+                device const uchar* bp = w_base + uint64_t(gn) * row_bytes + blk_idx * 34u;
+                const half d = *((device const half*)bp);
+                const char4 q4 = *((device const char4*)(bp + 2u + vc));
+                wv = d * half4(q4);
             }
-            Bs[c * 32u + r] = wv;
+            Bs[(vc + 0u) * 40u + r] = wv.x;
+            Bs[(vc + 1u) * 40u + r] = wv.y;
+            Bs[(vc + 2u) * 40u + r] = wv.z;
+            Bs[(vc + 3u) * 40u + r] = wv.w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0;
-            simdgroup_load(a0, &As[0u * 32u + kk], 32);
-            simdgroup_load(a1, &As[8u * 32u + kk], 32);
-            simdgroup_load(b0, &Bs[kk * 32u + sg_col], 32);
+            simdgroup_load(a0, &As[0u * 40u + kk], 40);
+            simdgroup_load(a1, &As[8u * 40u + kk], 40);
+            simdgroup_load(b0, &Bs[kk * 40u + sg_col], 40);
             simdgroup_multiply_accumulate(acc[0], a0, b0, acc[0]);
             simdgroup_multiply_accumulate(acc[1], a1, b0, acc[1]);
         }
@@ -150,7 +163,7 @@ kernel void dflash2_gemm_q8_0_mma(
     }
 }
 
-// Hardware simdgroup_matrix MMA BF16 GEMM for DFlash2 (BM=16, BN=32, BK=32)
+// Hardware simdgroup_matrix MMA BF16 GEMM for DFlash2 (BM=16, BN=32, BK=32, vectorized + bank-conflict-free!)
 // Dispatch: grid = ((N+31)/32, (T+15)/16, 1), threadgroup = (128, 1, 1)
 kernel void dflash2_gemm_bf16_mma(
     device const uchar*        df_base [[buffer(0)]],
@@ -161,8 +174,8 @@ kernel void dflash2_gemm_bf16_mma(
     uint                       tid     [[thread_index_in_threadgroup]],
     uint                       sg      [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half  As[16 * 32];
-    threadgroup half  Bs[32 * 32];
+    threadgroup half  As[16 * 40];
+    threadgroup half  Bs[32 * 40];
     threadgroup float Cs[16 * 32];
 
     const uint n0 = tgid.x * 32u;
@@ -174,30 +187,41 @@ kernel void dflash2_gemm_bf16_mma(
     acc[1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     device const uint16_t* W = (device const uint16_t*)(df_base + p.w_off);
+    const uint vr = tid >> 3;
+    const uint vc = (tid & 7u) << 2;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint idx = tid; idx < 512u; idx += 128u) {
-            const uint r = idx >> 5;
-            const uint c = idx & 31u;
-            const uint gt = t0 + r;
-            const uint gk = k0 + c;
-            As[idx] = (gt < p.T && gk < p.K) ? half(X[uint64_t(gt) * p.K + gk]) : half(0.0h);
+        const uint gk = k0 + vc;
+        {
+            const uint gt = t0 + vr;
+            float4 xv = (gt < p.T && gk + 3u < p.K)
+                ? *((device const float4*)(X + uint64_t(gt) * p.K + gk))
+                : float4(0.0f);
+            As[vr * 40u + vc + 0u] = half(xv.x);
+            As[vr * 40u + vc + 1u] = half(xv.y);
+            As[vr * 40u + vc + 2u] = half(xv.z);
+            As[vr * 40u + vc + 3u] = half(xv.w);
         }
-        for (uint idx = tid; idx < 1024u; idx += 128u) {
-            const uint r = idx >> 5;
-            const uint c = idx & 31u;
+        #pragma unroll
+        for (uint half_r = 0u; half_r < 32u; half_r += 16u) {
+            const uint r = vr + half_r;
             const uint gn = n0 + r;
-            const uint gk = k0 + c;
-            Bs[c * 32u + r] = (gn < p.N && gk < p.K) ? half(bf16_to_f32(W[uint64_t(gn) * p.K + gk])) : half(0.0h);
+            ushort4 wv = (gn < p.N && gk + 3u < p.K)
+                ? *((device const ushort4*)(W + uint64_t(gn) * p.K + gk))
+                : ushort4(0);
+            Bs[(vc + 0u) * 40u + r] = half(bf16_to_f32(wv.x));
+            Bs[(vc + 1u) * 40u + r] = half(bf16_to_f32(wv.y));
+            Bs[(vc + 2u) * 40u + r] = half(bf16_to_f32(wv.z));
+            Bs[(vc + 3u) * 40u + r] = half(bf16_to_f32(wv.w));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0;
-            simdgroup_load(a0, &As[0u * 32u + kk], 32);
-            simdgroup_load(a1, &As[8u * 32u + kk], 32);
-            simdgroup_load(b0, &Bs[kk * 32u + sg_col], 32);
+            simdgroup_load(a0, &As[0u * 40u + kk], 40);
+            simdgroup_load(a1, &As[8u * 40u + kk], 40);
+            simdgroup_load(b0, &Bs[kk * 40u + sg_col], 40);
             simdgroup_multiply_accumulate(acc[0], a0, b0, acc[0]);
             simdgroup_multiply_accumulate(acc[1], a1, b0, acc[1]);
         }
@@ -216,6 +240,148 @@ kernel void dflash2_gemm_bf16_mma(
         if (gt < p.T && gn < p.N) {
             Y[uint64_t(gt) * p.N + gn] = Cs[idx];
         }
+    }
+}
+
+// Dedicated BM=8, BN=32, BK=32 Q8_0 & BF16 MMA kernels for DFlash2 block-8 draft (zero wasted rows!)
+kernel void dflash2_gemm_q8_0_t8(
+    device const uchar*        df_base [[buffer(0)]],
+    device const float*        X       [[buffer(1)]],
+    device float*              Y       [[buffer(2)]],
+    constant DflashGemmParams& p       [[buffer(3)]],
+    uint2                      tgid    [[threadgroup_position_in_grid]],
+    uint                       tid     [[thread_index_in_threadgroup]],
+    uint                       sg      [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half  As[8  * 40];
+    threadgroup half  Bs[32 * 40];
+    threadgroup float Cs[8  * 32];
+
+    const uint n0 = tgid.x * 32u;
+    const uint sg_col = sg * 8u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint nb = p.K >> 5;
+    const uint64_t row_bytes = uint64_t(nb) * 34u;
+    device const uchar* w_base = df_base + p.w_off;
+    const uint vr = tid >> 3;
+    const uint vc = (tid & 7u) << 2;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        const uint blk_idx = k0 >> 5;
+        const uint gk = k0 + vc;
+        if (vr < 8u) {
+            float4 xv = (vr < p.T && gk + 3u < p.K)
+                ? *((device const float4*)(X + uint64_t(vr) * p.K + gk))
+                : float4(0.0f);
+            As[vr * 40u + vc + 0u] = half(xv.x);
+            As[vr * 40u + vc + 1u] = half(xv.y);
+            As[vr * 40u + vc + 2u] = half(xv.z);
+            As[vr * 40u + vc + 3u] = half(xv.w);
+        }
+        #pragma unroll
+        for (uint half_r = 0u; half_r < 32u; half_r += 16u) {
+            const uint r = vr + half_r;
+            const uint gn = n0 + r;
+            half4 wv = half4(0.0h);
+            if (gn < p.N && gk + 3u < p.K) {
+                device const uchar* bp = w_base + uint64_t(gn) * row_bytes + blk_idx * 34u;
+                const half d = *((device const half*)bp);
+                const char4 q4 = *((device const char4*)(bp + 2u + vc));
+                wv = d * half4(q4);
+            }
+            Bs[(vc + 0u) * 40u + r] = wv.x;
+            Bs[(vc + 1u) * 40u + r] = wv.y;
+            Bs[(vc + 2u) * 40u + r] = wv.z;
+            Bs[(vc + 3u) * 40u + r] = wv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a_f, b_f;
+            simdgroup_load(a_f, &As[kk], 40);
+            simdgroup_load(b_f, &Bs[kk * 40u + sg_col], 40);
+            simdgroup_multiply_accumulate(acc, a_f, b_f, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc, &Cs[sg_col], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31u;
+        const uint gn = n0 + c;
+        if (r < p.T && gn < p.N) Y[uint64_t(r) * p.N + gn] = Cs[idx];
+    }
+}
+
+kernel void dflash2_gemm_bf16_t8(
+    device const uchar*        df_base [[buffer(0)]],
+    device const float*        X       [[buffer(1)]],
+    device float*              Y       [[buffer(2)]],
+    constant DflashGemmParams& p       [[buffer(3)]],
+    uint2                      tgid    [[threadgroup_position_in_grid]],
+    uint                       tid     [[thread_index_in_threadgroup]],
+    uint                       sg      [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half  As[8  * 40];
+    threadgroup half  Bs[32 * 40];
+    threadgroup float Cs[8  * 32];
+
+    const uint n0 = tgid.x * 32u;
+    const uint sg_col = sg * 8u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    device const uint16_t* W = (device const uint16_t*)(df_base + p.w_off);
+    const uint vr = tid >> 3;
+    const uint vc = (tid & 7u) << 2;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        const uint gk = k0 + vc;
+        if (vr < 8u) {
+            float4 xv = (vr < p.T && gk + 3u < p.K)
+                ? *((device const float4*)(X + uint64_t(vr) * p.K + gk))
+                : float4(0.0f);
+            As[vr * 40u + vc + 0u] = half(xv.x);
+            As[vr * 40u + vc + 1u] = half(xv.y);
+            As[vr * 40u + vc + 2u] = half(xv.z);
+            As[vr * 40u + vc + 3u] = half(xv.w);
+        }
+        #pragma unroll
+        for (uint half_r = 0u; half_r < 32u; half_r += 16u) {
+            const uint r = vr + half_r;
+            const uint gn = n0 + r;
+            ushort4 wv = (gn < p.N && gk + 3u < p.K)
+                ? *((device const ushort4*)(W + uint64_t(gn) * p.K + gk))
+                : ushort4(0);
+            Bs[(vc + 0u) * 40u + r] = half(bf16_to_f32(wv.x));
+            Bs[(vc + 1u) * 40u + r] = half(bf16_to_f32(wv.y));
+            Bs[(vc + 2u) * 40u + r] = half(bf16_to_f32(wv.z));
+            Bs[(vc + 3u) * 40u + r] = half(bf16_to_f32(wv.w));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a_f, b_f;
+            simdgroup_load(a_f, &As[kk], 40);
+            simdgroup_load(b_f, &Bs[kk * 40u + sg_col], 40);
+            simdgroup_multiply_accumulate(acc, a_f, b_f, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc, &Cs[sg_col], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31u;
+        const uint gn = n0 + c;
+        if (r < p.T && gn < p.N) Y[uint64_t(r) * p.N + gn] = Cs[idx];
     }
 }
 
@@ -500,89 +666,113 @@ kernel void dflash2_head_partial_topk16(
     uint                      lane         [[thread_index_in_simdgroup]],
     uint                      sg           [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float   sg_max[4];
-    threadgroup float   sg_sum[4];
-    threadgroup int32_t sg_ids[4][16];
-    threadgroup float   sg_vals[4][16];
+    // Zero register spill! Only lane 0 tracks top-16 in threadgroup memory (4 sg x 7 pos x 16 = 3.5 KiB!)
+    // Reads lm_head INT8 weights ONCE across all D1<=7 draft positions!
+    // Dispatch: grid = (n_tiles, 1, 1), threadgroup = (128, 1, 1)
+    threadgroup float   tg_max[4][7];
+    threadgroup float   tg_sum[4][7];
+    threadgroup int32_t tg_ids[4][7][16];
+    threadgroup float   tg_vals[4][7][16];
+    threadgroup float   tg_minv[4][7];
+    threadgroup uint    tg_mink[4][7];
 
     const uint tile = tgid.x;
-    const uint row_p = tgid.y;
-    if (tile >= p.n_tiles || row_p >= p.D1) return;
+    if (tile >= p.n_tiles) return;
 
     const uint per_tile = (p.n_vocab + p.n_tiles - 1u) / p.n_tiles;
     const uint i0 = tile * per_tile;
     const uint i1 = min(p.n_vocab, i0 + per_tile);
+    const uint D1 = min(p.D1, 7u);
+
+    if (lane == 0u) {
+        for (uint d = 0u; d < D1; ++d) {
+            tg_max[sg][d]  = -INFINITY;
+            tg_sum[sg][d]  = 0.0f;
+            tg_minv[sg][d] = -INFINITY;
+            tg_mink[sg][d] = 0u;
+            for (uint k = 0u; k < 16u; ++k) {
+                tg_ids[sg][d][k]  = -1;
+                tg_vals[sg][d][k] = -INFINITY;
+            }
+        }
+    }
 
     device const int8_t* codes  = (device const int8_t*)(head_base + p.codes_off);
     device const float*  scales = (device const float*)(head_base + p.scales_off);
-    device const float*  xp     = x_fin + uint64_t(row_p) * p.n_embd;
-
-    float local_max = -INFINITY;
-    float local_sum = 0.0f;
-    int32_t top_id[16];
-    float   top_v[16];
-    for (uint k = 0u; k < 16u; ++k) { top_id[k] = -1; top_v[k] = -INFINITY; }
+    const uint k4 = p.n_embd >> 2;
 
     for (uint idx = i0 + sg; idx < i1; idx += 4u) {
         const uint tok_id = (p.use_list != 0u) ? active_vocab[idx] : idx;
         device const char4* w4 = (device const char4*)(codes + uint64_t(tok_id) * p.n_embd);
-        device const float4* x4 = (device const float4*)xp;
-        const uint k4 = p.n_embd >> 2;
 
-        float acc = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f, acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f;
+        device const float4* x0 = (device const float4*)(x_fin + 0u * p.n_embd);
+        device const float4* x1 = (device const float4*)(x_fin + 1u * p.n_embd);
+        device const float4* x2 = (device const float4*)(x_fin + 2u * p.n_embd);
+        device const float4* x3 = (device const float4*)(x_fin + 3u * p.n_embd);
+        device const float4* x4 = (device const float4*)(x_fin + 4u * p.n_embd);
+        device const float4* x5 = (device const float4*)(x_fin + 5u * p.n_embd);
+        device const float4* x6 = (device const float4*)(x_fin + 6u * p.n_embd);
+
         for (uint j = lane; j < k4; j += 32u) {
-            acc = fma(float4(w4[j]).x, x4[j].x, acc);
-            acc = fma(float4(w4[j]).y, x4[j].y, acc);
-            acc = fma(float4(w4[j]).z, x4[j].z, acc);
-            acc = fma(float4(w4[j]).w, x4[j].w, acc);
+            const float4 wf = float4(w4[j]);
+            if (D1 > 0u) acc0 += dot(wf, x0[j]);
+            if (D1 > 1u) acc1 += dot(wf, x1[j]);
+            if (D1 > 2u) acc2 += dot(wf, x2[j]);
+            if (D1 > 3u) acc3 += dot(wf, x3[j]);
+            if (D1 > 4u) acc4 += dot(wf, x4[j]);
+            if (D1 > 5u) acc5 += dot(wf, x5[j]);
+            if (D1 > 6u) acc6 += dot(wf, x6[j]);
         }
-        const float lg = simd_sum(acc) * scales[tok_id];
-
+        const float sc = scales[tok_id];
+        float lgs[7] = {
+            simd_sum(acc0) * sc, simd_sum(acc1) * sc, simd_sum(acc2) * sc,
+            simd_sum(acc3) * sc, simd_sum(acc4) * sc, simd_sum(acc5) * sc,
+            simd_sum(acc6) * sc
+        };
         if (lane == 0u) {
-            if (lg > local_max) {
-                if (local_max > -INFINITY) local_sum *= exp(local_max - lg);
-                local_max = lg;
-                local_sum += 1.0f;
-            } else {
-                local_sum += exp(lg - local_max);
+            for (uint d = 0u; d < D1; ++d) {
+                const float lg = lgs[d];
+                const float lm = tg_max[sg][d];
+                if (lg > lm) {
+                    if (lm > -INFINITY) tg_sum[sg][d] *= exp(lm - lg);
+                    tg_max[sg][d] = lg;
+                    tg_sum[sg][d] += 1.0f;
+                } else {
+                    tg_sum[sg][d] += exp(lg - lm);
+                }
+                if (lg > tg_minv[sg][d]) {
+                    const uint mk = tg_mink[sg][d];
+                    tg_ids[sg][d][mk]  = int32_t(tok_id);
+                    tg_vals[sg][d][mk] = lg;
+                    uint nk = 0u;
+                    float nv = tg_vals[sg][d][0];
+                    for (uint k = 1u; k < 16u; ++k) {
+                        if (tg_vals[sg][d][k] < nv) { nv = tg_vals[sg][d][k]; nk = k; }
+                    }
+                    tg_minv[sg][d] = nv;
+                    tg_mink[sg][d] = nk;
+                }
             }
-            // Insert into top-16 if larger than current min
-            uint min_k = 0u;
-            float min_val = top_v[0];
-            for (uint k = 1u; k < 16u; ++k) {
-                if (top_v[k] < min_val) { min_val = top_v[k]; min_k = k; }
-            }
-            if (lg > min_val) {
-                top_id[min_k] = int32_t(tok_id);
-                top_v[min_k]  = lg;
-            }
-        }
-    }
-
-    if (lane == 0u) {
-        sg_max[sg] = local_max;
-        sg_sum[sg] = local_sum;
-        for (uint k = 0u; k < 16u; ++k) {
-            sg_ids[sg][k]  = top_id[k];
-            sg_vals[sg][k] = top_v[k];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Thread 0 merges the 4 simdgroups into 1 PartialTop16 for this tile
-    if (tid == 0u) {
-        float gm = max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3]));
+    // Parallelize merge across D1 threads (tid 0..D1-1) instead of single thread 0!
+    if (tid < D1) {
+        const uint d = tid;
+        float gm = max(max(tg_max[0][d], tg_max[1][d]), max(tg_max[2][d], tg_max[3][d]));
         float gs = 0.0f;
         for (uint s = 0u; s < 4u; ++s) {
-            if (sg_max[s] > -INFINITY) gs += sg_sum[s] * exp(sg_max[s] - gm);
+            if (tg_max[s][d] > -INFINITY) gs += tg_sum[s][d] * exp(tg_max[s][d] - gm);
         }
         int32_t mid[16];
         float   mval[16];
         for (uint k = 0u; k < 16u; ++k) { mid[k] = -1; mval[k] = -INFINITY; }
         for (uint s = 0u; s < 4u; ++s) {
             for (uint k = 0u; k < 16u; ++k) {
-                const float v = sg_vals[s][k];
-                const int32_t cid = sg_ids[s][k];
+                const float v = tg_vals[s][d][k];
+                const int32_t cid = tg_ids[s][d][k];
                 if (cid < 0) continue;
                 uint min_k = 0u;
                 float min_v = mval[0];
@@ -592,7 +782,7 @@ kernel void dflash2_head_partial_topk16(
                 if (v > min_v) { mid[min_k] = cid; mval[min_k] = v; }
             }
         }
-        device PartialTop16& dst = partials_out[row_p * p.n_tiles + tile];
+        device PartialTop16& dst = partials_out[d * p.n_tiles + tile];
         dst.max_v   = gm;
         dst.sum_exp = gs;
         for (uint k = 0u; k < 16u; ++k) {

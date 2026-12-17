@@ -58,37 +58,50 @@ if(OBSIDIAN_HAS_METAL)
     target_link_libraries(obsidian_metal PUBLIC obsidian_core "-framework Metal" "-framework Foundation")
 
     set(METAL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/kernels")
-    set(METAL_SHADERS
-        nvfp4_moe
-        dense_i8_fp8
-        gdn
-        qsa
-        ple_router
-        prefill_gemm
-        dflash2
-        vision
-    )
-    set(AIR_FILES "")
-    foreach(SH ${METAL_SHADERS})
-        set(SRC "${METAL_DIR}/${SH}.metal")
-        set(AIR "${CMAKE_BINARY_DIR}/${SH}.air")
-        add_custom_command(
-            OUTPUT "${AIR}"
-            COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 -I "${METAL_DIR}" -c "${SRC}" -o "${AIR}"
-            DEPENDS "${SRC}" "${METAL_DIR}/common.metal"
-            COMMENT "Compiling Metal shader ${SH}.metal -> ${SH}.air"
-        )
-        list(APPEND AIR_FILES "${AIR}")
-    endforeach()
+    target_compile_definitions(obsidian_metal PRIVATE OBSIDIAN_METAL_KERNELS_DIR="${METAL_DIR}")
 
-    set(METALLIB "${CMAKE_BINARY_DIR}/obsidian.metallib")
-    add_custom_command(
-        OUTPUT "${METALLIB}"
-        COMMAND xcrun -sdk macosx metallib ${AIR_FILES} -o "${METALLIB}"
-        DEPENDS ${AIR_FILES}
-        COMMENT "Linking Apple Silicon Metal library -> obsidian.metallib"
+    execute_process(
+        COMMAND xcrun -sdk macosx --find metal
+        RESULT_VARIABLE METAL_FIND_RC
+        OUTPUT_QUIET ERROR_QUIET
     )
-    add_custom_target(obsidian_shaders ALL DEPENDS "${METALLIB}")
+    if(METAL_FIND_RC EQUAL 0)
+        set(OBSIDIAN_BUILD_METALLIB ON)
+        set(METAL_SHADERS
+            nvfp4_moe
+            dense_i8_fp8
+            gdn
+            qsa
+            ple_router
+            prefill_gemm
+            dflash2
+            vision
+        )
+        set(AIR_FILES "")
+        foreach(SH ${METAL_SHADERS})
+            set(SRC "${METAL_DIR}/${SH}.metal")
+            set(AIR "${CMAKE_BINARY_DIR}/${SH}.air")
+            add_custom_command(
+                OUTPUT "${AIR}"
+                COMMAND xcrun -sdk macosx metal -std=metal3.1 -O3 -I "${METAL_DIR}" -c "${SRC}" -o "${AIR}"
+                DEPENDS "${SRC}" "${METAL_DIR}/common.metal"
+                COMMENT "Compiling Metal shader ${SH}.metal -> ${SH}.air"
+            )
+            list(APPEND AIR_FILES "${AIR}")
+        endforeach()
+
+        set(METALLIB "${CMAKE_BINARY_DIR}/obsidian.metallib")
+        add_custom_command(
+            OUTPUT "${METALLIB}"
+            COMMAND xcrun -sdk macosx metallib ${AIR_FILES} -o "${METALLIB}"
+            DEPENDS ${AIR_FILES}
+            COMMENT "Linking Apple Silicon Metal library -> obsidian.metallib"
+        )
+        add_custom_target(obsidian_shaders ALL DEPENDS "${METALLIB}")
+    else()
+        set(OBSIDIAN_BUILD_METALLIB OFF)
+        message(STATUS "Obsidian: xcrun metal not found (CLT-only macOS); runtime Metal shader compilation enabled from ${METAL_DIR}")
+    endif()
 endif()
 
 add_executable(obsidian src/main.cpp)
@@ -99,7 +112,9 @@ add_executable(test_metal_parity tests/test_metal_parity.cpp)
 if(OBSIDIAN_HAS_METAL)
     foreach(TGT obsidian obsidian-bench test_kernels test_metal_parity)
         target_link_libraries(${TGT} PRIVATE obsidian_metal)
-        add_dependencies(${TGT} obsidian_shaders)
+        if(OBSIDIAN_BUILD_METALLIB)
+            add_dependencies(${TGT} obsidian_shaders)
+        endif()
     endforeach()
 else()
     foreach(TGT obsidian obsidian-bench test_kernels test_metal_parity)

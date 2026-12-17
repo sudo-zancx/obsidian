@@ -2,6 +2,7 @@
 
 // ============================================================================
 // Dense INT8 (dense_i8 & head_i8), BF16, and FP8 E4M3FN Hyper-Connection Kernels
+// Tuned for Apple M5 Max 32-core / 40-core Unified Memory Bandwidth
 // ============================================================================
 
 struct GemvParams {
@@ -11,8 +12,18 @@ struct GemvParams {
     uint32_t n_out;
 };
 
+struct MultiGemvParams {
+    uint64_t codes_off;
+    uint64_t scales_off;
+    uint32_t T;      // 1..8 tokens in registers
+    uint32_t K;      // input dim (multiple of 4)
+    uint32_t N;      // output dim
+    float    post_scale;
+    uint32_t apply_silu;
+};
+
 // INT8 row-major [n_out, n_in] + FP32 [n_out] scales -> FP32 [n_out]
-// Coalesced char4 / float4 loads across 32-lane simdgroup; 4 simdgroups (rows) per threadgroup!
+// 4 simdgroups (4 rows) per threadgroup; unrolled 2x char4 (8 elements/iter/lane)
 // Dispatch: grid = ((n_out + 3) / 4, 1, 1), threadgroup = (128, 1, 1)
 kernel void gemv_i8_row(
     device const uchar*  sec_base [[buffer(0)]],
@@ -26,23 +37,74 @@ kernel void gemv_i8_row(
     const uint row = tgid.x * 4u + sg;
     if (row >= p.n_out) return;
 
-    device const char4* w4 = (device const char4*)(sec_base + p.codes_off + uint64_t(row) * p.n_in);
+    device const char4*  w4 = (device const char4*)(sec_base + p.codes_off + uint64_t(row) * p.n_in);
     device const float4* x4 = (device const float4*)x;
     const uint n4 = p.n_in >> 2;
 
-    float acc = 0.0f;
-    for (uint j = lane; j < n4; j += 32u) {
-        char4 wv = w4[j];
-        float4 xv = x4[j];
-        acc = fma(float(wv.x), xv.x, acc);
-        acc = fma(float(wv.y), xv.y, acc);
-        acc = fma(float(wv.z), xv.z, acc);
-        acc = fma(float(wv.w), xv.w, acc);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint j = lane;
+    for (; j + 32u < n4; j += 64u) {
+        char4 w0 = w4[j];
+        float4 x0 = x4[j];
+        char4 w1 = w4[j + 32u];
+        float4 x1 = x4[j + 32u];
+        acc0 = fma(float(w0.x), x0.x, acc0);
+        acc0 = fma(float(w0.y), x0.y, acc0);
+        acc0 = fma(float(w0.z), x0.z, acc0);
+        acc0 = fma(float(w0.w), x0.w, acc0);
+        acc1 = fma(float(w1.x), x1.x, acc1);
+        acc1 = fma(float(w1.y), x1.y, acc1);
+        acc1 = fma(float(w1.z), x1.z, acc1);
+        acc1 = fma(float(w1.w), x1.w, acc1);
     }
-    acc = simd_sum(acc);
+    if (j < n4) {
+        char4 w0 = w4[j];
+        float4 x0 = x4[j];
+        acc0 = fma(float(w0.x), x0.x, acc0);
+        acc0 = fma(float(w0.y), x0.y, acc0);
+        acc0 = fma(float(w0.z), x0.z, acc0);
+        acc0 = fma(float(w0.w), x0.w, acc0);
+    }
+    float acc = simd_sum(acc0 + acc1);
     if (lane == 0u) {
         device const float* scales = (device const float*)(sec_base + p.scales_off);
         y[row] = acc * scales[row];
+    }
+}
+
+// Multi-token INT8 GEMV (T = 2..8): loads W ONCE and multiplies across all T tokens in registers!
+// Dispatch: grid = ((N + 3) / 4, 1, 1), threadgroup = (128, 1, 1)
+kernel void gemv_i8_multi(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint3                     tgid     [[threadgroup_position_in_grid]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.x * 4u + sg;
+    if (row >= p.N) return;
+
+    device const char4* w4 = (device const char4*)(sec_base + p.codes_off + uint64_t(row) * p.K);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = lane; j < n4; j += 32u) {
+        char4 wv = w4[j];
+        float4 wf = float4(wv);
+        for (uint t = 0u; t < T; ++t) {
+            float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            acc[t] += dot(wf, xv);
+        }
+    }
+    device const float* scales = (device const float*)(sec_base + p.scales_off);
+    const float sc = scales[row];
+    for (uint t = 0u; t < T; ++t) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) Y[uint64_t(t) * p.N + row] = s * sc;
     }
 }
 
@@ -77,7 +139,81 @@ kernel void gemv_bf16_row(
     if (lane == 0u) y[row] = acc;
 }
 
-// FP8 E4M3FN row-major [rows, cols] + BF16 [rows] scales -> FP32 [rows] (with optional post-scale & SiLU)
+// Wide-TG BF16 GEMV for tiny-N / large-K projections (e.g. hc_inject: N=4, K=8192)
+// 1 threadgroup (256 threads = 8 simdgroups) per output row -> 8x faster than 1 simdgroup!
+// Dispatch: grid = (N, T, 1), threadgroup = (256, 1, 1)
+kernel void gemv_bf16_wide(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint2                     tgid     [[threadgroup_position_in_grid]],
+    uint                      tid      [[thread_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.x;
+    const uint t = tgid.y;
+    if (row >= p.N || t >= p.T) return;
+
+    threadgroup float partials[8];
+    device const ushort4* w4 = (device const ushort4*)(sec_base + p.codes_off + uint64_t(row) * p.K * 2u);
+    device const float4*  x4 = (device const float4*)(X + uint64_t(t) * p.K);
+    const uint n4 = p.K >> 2;
+
+    float acc = 0.0f;
+    for (uint j = tid; j < n4; j += 256u) {
+        ushort4 wv = w4[j];
+        float4 xv = x4[j];
+        acc = fma(bf16_to_f32(wv.x), xv.x, acc);
+        acc = fma(bf16_to_f32(wv.y), xv.y, acc);
+        acc = fma(bf16_to_f32(wv.z), xv.z, acc);
+        acc = fma(bf16_to_f32(wv.w), xv.w, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) partials[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = (lane < 8u) ? partials[lane] : 0.0f;
+        tot = simd_sum(tot);
+        if (lane == 0u) Y[uint64_t(t) * p.N + row] = tot;
+    }
+}
+
+// Multi-token BF16 GEMV (T = 2..8): loads W ONCE across all T tokens!
+// Dispatch: grid = ((N + 3) / 4, 1, 1), threadgroup = (128, 1, 1)
+kernel void gemv_bf16_multi(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint3                     tgid     [[threadgroup_position_in_grid]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.x * 4u + sg;
+    if (row >= p.N) return;
+
+    device const ushort4* w4 = (device const ushort4*)(sec_base + p.codes_off + uint64_t(row) * p.K * 2u);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = lane; j < n4; j += 32u) {
+        ushort4 wv = w4[j];
+        float4 wf = float4(bf16_to_f32(wv.x), bf16_to_f32(wv.y), bf16_to_f32(wv.z), bf16_to_f32(wv.w));
+        for (uint t = 0u; t < T; ++t) {
+            float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            acc[t] += dot(wf, xv);
+        }
+    }
+    for (uint t = 0u; t < T; ++t) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) Y[uint64_t(t) * p.N + row] = s;
+    }
+}
+
+// FP8 E4M3FN row-major [rows, cols] + BF16 [rows] scales -> FP32 [rows]
 struct Fp8GemvParams {
     uint64_t codes_off;
     uint64_t scales_off;
@@ -87,6 +223,8 @@ struct Fp8GemvParams {
     uint32_t apply_silu;
 };
 
+// High-occupancy FP8 GEMV using 1-cycle kE4M3FnLut!
+// Dispatch: grid = ((rows + 3) / 4, 1, 1), threadgroup = (128, 1, 1)
 kernel void gemv_fp8_row(
     device const uchar*     sec_base [[buffer(0)]],
     device const float*     x        [[buffer(1)]],
@@ -103,21 +241,204 @@ kernel void gemv_fp8_row(
     device const float4* x4 = (device const float4*)x;
     const uint n4 = p.cols >> 2;
 
-    float acc = 0.0f;
-    for (uint j = lane; j < n4; j += 32u) {
-        uchar4 wv = w4[j];
-        float4 xv = x4[j];
-        acc = fma(e4m3fn_to_f32(wv.x), xv.x, acc);
-        acc = fma(e4m3fn_to_f32(wv.y), xv.y, acc);
-        acc = fma(e4m3fn_to_f32(wv.z), xv.z, acc);
-        acc = fma(e4m3fn_to_f32(wv.w), xv.w, acc);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    uint j = lane;
+    for (; j + 32u < n4; j += 64u) {
+        uchar4 w0 = w4[j];
+        float4 x0 = x4[j];
+        uchar4 w1 = w4[j + 32u];
+        float4 x1 = x4[j + 32u];
+        acc0 += dot(float4(kE4M3FnLut[w0.x], kE4M3FnLut[w0.y], kE4M3FnLut[w0.z], kE4M3FnLut[w0.w]), x0);
+        acc1 += dot(float4(kE4M3FnLut[w1.x], kE4M3FnLut[w1.y], kE4M3FnLut[w1.z], kE4M3FnLut[w1.w]), x1);
     }
-    acc = simd_sum(acc);
+    if (j < n4) {
+        uchar4 w0 = w4[j];
+        float4 x0 = x4[j];
+        acc0 += dot(float4(kE4M3FnLut[w0.x], kE4M3FnLut[w0.y], kE4M3FnLut[w0.z], kE4M3FnLut[w0.w]), x0);
+    }
+    float acc = simd_sum(acc0 + acc1);
     if (lane == 0u) {
         device const ushort* scales = (device const ushort*)(sec_base + p.scales_off);
         float v = acc * bf16_to_f32(scales[row]) * p.post_scale;
         if (p.apply_silu != 0u) v = silu_f32(v);
         y[row] = v;
+    }
+}
+
+// Multi-token FP8 GEMV (T = 2..8): loads FP8 weights ONCE with 1-cycle LUT across all T tokens!
+// Dispatch: grid = ((N + 3) / 4, 1, 1), threadgroup = (128, 1, 1)
+kernel void gemv_fp8_multi(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint3                     tgid     [[threadgroup_position_in_grid]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.x * 4u + sg;
+    if (row >= p.N) return;
+
+    device const uchar4* w4 = (device const uchar4*)(sec_base + p.codes_off + uint64_t(row) * p.K);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = lane; j < n4; j += 32u) {
+        uchar4 wv = w4[j];
+        float4 wf = float4(kE4M3FnLut[wv.x], kE4M3FnLut[wv.y], kE4M3FnLut[wv.z], kE4M3FnLut[wv.w]);
+        for (uint t = 0u; t < T; ++t) {
+            float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            acc[t] += dot(wf, xv);
+        }
+    }
+    device const ushort* scales = (device const ushort*)(sec_base + p.scales_off);
+    const float sc = bf16_to_f32(scales[row]) * p.post_scale;
+    for (uint t = 0u; t < T; ++t) {
+        float v = simd_sum(acc[t]) * sc;
+        if (p.apply_silu != 0u) v = silu_f32(v);
+        if (lane == 0u) Y[uint64_t(t) * p.N + row] = v;
+    }
+}
+
+// Wide-TG INT8 GEMV for small-N / large-K projections (e.g. ffn_gate_shexp N=512, qsa k/v N=512)
+// 1 threadgroup (128 threads = 4 simdgroups splitting K) per output row -> 4x more TGs on 32-core GPU!
+// Dispatch: grid = (N, 1, 1), threadgroup = (128, 1, 1)
+kernel void gemv_i8_wide_multi(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint                      row      [[threadgroup_position_in_grid]],
+    uint                      tid      [[thread_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.N) return;
+    threadgroup float partials[4][8];
+
+    device const char4* w4 = (device const char4*)(sec_base + p.codes_off + uint64_t(row) * p.K);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = tid; j < n4; j += 128u) {
+        const float4 wf = float4(w4[j]);
+        for (uint t = 0u; t < T; ++t) {
+            const float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            acc[t] += dot(wf, xv);
+        }
+    }
+    for (uint t = 0u; t < T; ++t) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) partials[sg][t] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < T) {
+        device const float* scales = (device const float*)(sec_base + p.scales_off);
+        const float tot = partials[0][tid] + partials[1][tid] + partials[2][tid] + partials[3][tid];
+        Y[uint64_t(tid) * p.N + row] = tot * scales[row];
+    }
+}
+
+// Wide-TG FP8 GEMV for small-N / large-K (hc_down: N=256, K=8192 -> 256 TGs x 128 threads = 100% GPU!)
+// Handles T = 1..8 tokens in one pass with 1-cycle kE4M3FnLut!
+// Dispatch: grid = (N, 1, 1), threadgroup = (128, 1, 1)
+kernel void gemv_fp8_wide_multi(
+    device const uchar*       sec_base [[buffer(0)]],
+    device const float*       X        [[buffer(1)]],
+    device float*             Y        [[buffer(2)]],
+    constant MultiGemvParams& p        [[buffer(3)]],
+    uint                      row      [[threadgroup_position_in_grid]],
+    uint                      tid      [[thread_index_in_threadgroup]],
+    uint                      lane     [[thread_index_in_simdgroup]],
+    uint                      sg       [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.N) return;
+    threadgroup float partials[4][8];
+
+    device const uchar4* w4 = (device const uchar4*)(sec_base + p.codes_off + uint64_t(row) * p.K);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = tid; j < n4; j += 128u) {
+        const uchar4 wv = w4[j];
+        const float4 wf = float4(kE4M3FnLut[wv.x], kE4M3FnLut[wv.y], kE4M3FnLut[wv.z], kE4M3FnLut[wv.w]);
+        for (uint t = 0u; t < T; ++t) {
+            const float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            acc[t] += dot(wf, xv);
+        }
+    }
+    for (uint t = 0u; t < T; ++t) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) partials[sg][t] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < T) {
+        device const ushort* scales = (device const ushort*)(sec_base + p.scales_off);
+        float v = (partials[0][tid] + partials[1][tid] + partials[2][tid] + partials[3][tid])
+                * bf16_to_f32(scales[row]) * p.post_scale;
+        if (p.apply_silu != 0u) v = silu_f32(v);
+        Y[uint64_t(tid) * p.N + row] = v;
+    }
+}
+
+// Fused Shared Expert Gate + Up + SwiGLU for T = 1..8 (reads X ONCE, zero shexp_up write, zero extra dispatch!)
+// Dispatch: grid = (N, 1, 1), threadgroup = (128, 1, 1) (512 TGs -> 100% 32-core occupancy!)
+struct FusedShexpParams {
+    uint64_t g_codes_off;
+    uint64_t g_scales_off;
+    uint64_t u_codes_off;
+    uint64_t u_scales_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+};
+
+kernel void shexp_gate_up_swiglu_i8(
+    device const uchar*        sec_base [[buffer(0)]],
+    device const float*        X        [[buffer(1)]],
+    device float*              Y        [[buffer(2)]],
+    constant FusedShexpParams& p        [[buffer(3)]],
+    uint                       row      [[threadgroup_position_in_grid]],
+    uint                       tid      [[thread_index_in_threadgroup]],
+    uint                       lane     [[thread_index_in_simdgroup]],
+    uint                       sg       [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.N) return;
+    threadgroup float p_g[4][8];
+    threadgroup float p_u[4][8];
+
+    device const char4* wg4 = (device const char4*)(sec_base + p.g_codes_off + uint64_t(row) * p.K);
+    device const char4* wu4 = (device const char4*)(sec_base + p.u_codes_off + uint64_t(row) * p.K);
+    const uint n4 = p.K >> 2;
+    const uint T = p.T;
+
+    float ga[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float ua[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint j = tid; j < n4; j += 128u) {
+        const float4 gf = float4(wg4[j]);
+        const float4 uf = float4(wu4[j]);
+        for (uint t = 0u; t < T; ++t) {
+            const float4 xv = ((device const float4*)(X + uint64_t(t) * p.K))[j];
+            ga[t] += dot(gf, xv);
+            ua[t] += dot(uf, xv);
+        }
+    }
+    for (uint t = 0u; t < T; ++t) {
+        float sg_v = simd_sum(ga[t]);
+        float su_v = simd_sum(ua[t]);
+        if (lane == 0u) { p_g[sg][t] = sg_v; p_u[sg][t] = su_v; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < T) {
+        const float gsc = ((device const float*)(sec_base + p.g_scales_off))[row];
+        const float usc = ((device const float*)(sec_base + p.u_scales_off))[row];
+        const float gv = (p_g[0][tid] + p_g[1][tid] + p_g[2][tid] + p_g[3][tid]) * gsc;
+        const float uv = (p_u[0][tid] + p_u[1][tid] + p_u[2][tid] + p_u[3][tid]) * usc;
+        Y[uint64_t(tid) * p.N + row] = silu_f32(gv) * uv;
     }
 }
 

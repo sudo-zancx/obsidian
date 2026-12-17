@@ -18,9 +18,43 @@ struct MoeParams {
     uint32_t k_experts;   // 8
 };
 
+// Fast 16-element sub-block dot: 8 bytes (two uint32_t) of packed FP4 nibbles x 16 floats (four float4)
+inline float nvfp4_subblock_dot(uint32_t q0, uint32_t q1, device const float4* xs4) {
+    const float4 x0 = xs4[0];
+    const float4 x1 = xs4[1];
+    const float4 x2 = xs4[2];
+    const float4 x3 = xs4[3];
+
+    const float4 lo0 = float4(
+        kValuesFp4F[(q0 >>  0) & 0xFu],
+        kValuesFp4F[(q0 >>  8) & 0xFu],
+        kValuesFp4F[(q0 >> 16) & 0xFu],
+        kValuesFp4F[(q0 >> 24) & 0xFu]
+    );
+    const float4 hi0 = float4(
+        kValuesFp4F[(q0 >>  4) & 0xFu],
+        kValuesFp4F[(q0 >> 12) & 0xFu],
+        kValuesFp4F[(q0 >> 20) & 0xFu],
+        kValuesFp4F[(q0 >> 28) & 0xFu]
+    );
+    const float4 lo1 = float4(
+        kValuesFp4F[(q1 >>  0) & 0xFu],
+        kValuesFp4F[(q1 >>  8) & 0xFu],
+        kValuesFp4F[(q1 >> 16) & 0xFu],
+        kValuesFp4F[(q1 >> 24) & 0xFu]
+    );
+    const float4 hi1 = float4(
+        kValuesFp4F[(q1 >>  4) & 0xFu],
+        kValuesFp4F[(q1 >> 12) & 0xFu],
+        kValuesFp4F[(q1 >> 20) & 0xFu],
+        kValuesFp4F[(q1 >> 28) & 0xFu]
+    );
+    return dot(lo0, x0) + dot(lo1, x1) + dot(hi0, x2) + dot(hi1, x3);
+}
+
 // Kernel 1: Fused Gate + Up + SwiGLU across all K=8 selected experts.
-// Dispatch: grid = (n_ff / 4, k_experts, 1), threadgroup = (128, 1, 1) -> 4 simdgroups (1 row per simdgroup)
-// Each simdgroup (32 lanes) maps 1:1 to the 32 BlockNvfp4 blocks in a 2048-wide row!
+// Coalesced 32-bit uint loads + float4 activation loads + 1-cycle LUTs!
+// Dispatch: grid = (n_ff / 4, k_experts, 1), threadgroup = (128, 1, 1)
 kernel void nvfp4_moe_gate_up_swiglu(
     device const uchar*     experts_base [[buffer(0)]],
     device const float*     x            [[buffer(1)]], // [2048]
@@ -40,48 +74,38 @@ kernel void nvfp4_moe_gate_up_swiglu(
     const uint64_t blob_off = p.layer_off + uint64_t(eid) * p.blob_bytes;
     device const uchar* blob = experts_base + blob_off;
 
-    const uint nb = p.n_embd / 64u; // 32 blocks
+    const uint nb = p.n_embd >> 6; // 32 blocks
     const uint gu_row_bytes = nb * 36u;
     const uint64_t gu_mat_bytes = uint64_t(p.n_ff) * gu_row_bytes;
-    const uint64_t down_mat_bytes = uint64_t(p.n_embd) * (p.n_ff / 64u) * 36u;
+    const uint64_t down_mat_bytes = uint64_t(p.n_embd) * (p.n_ff >> 6) * 36u;
 
     device const float* trailer = (device const float*)(blob + 2u * gu_mat_bytes + down_mat_bytes);
     const float s_gate = trailer[0];
     const float s_up   = trailer[1];
 
-    device const BlockNvfp4* g_row = (device const BlockNvfp4*)(blob + uint64_t(row) * gu_row_bytes);
-    device const BlockNvfp4* u_row = (device const BlockNvfp4*)(blob + gu_mat_bytes + uint64_t(row) * gu_row_bytes);
+    device const uchar* g_row = blob + uint64_t(row) * gu_row_bytes;
+    device const uchar* u_row = blob + gu_mat_bytes + uint64_t(row) * gu_row_bytes;
 
     float g_acc = 0.0f;
     float u_acc = 0.0f;
 
-    // For n_embd=2048, nb=32 -> each lane handles exactly 1 block (64 elements) with zero loop overhead!
     for (uint b = simd_lane; b < nb; b += 32u) {
-        const BlockNvfp4 gb = g_row[b];
-        const BlockNvfp4 ub = u_row[b];
-        device const float* xb = x + b * 64u;
+        device const uchar* gb_ptr = g_row + b * 36u;
+        device const uchar* ub_ptr = u_row + b * 36u;
+        const uchar4 gd4 = *((device const uchar4*)gb_ptr);
+        const uchar4 ud4 = *((device const uchar4*)ub_ptr);
+        device const uint32_t* gq = (device const uint32_t*)(gb_ptr + 4u);
+        device const uint32_t* uq = (device const uint32_t*)(ub_ptr + 4u);
+        device const float4* xb4 = (device const float4*)(x + b * 64u);
 
-        #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) {
-            const float gd = ue4m3_half_to_f32(gb.d[s]);
-            const float ud = ue4m3_half_to_f32(ub.d[s]);
-            device const float* xs = xb + s * 16u;
-            float gs = 0.0f;
-            float us = 0.0f;
-            #pragma unroll
-            for (uint j = 0u; j < 8u; ++j) {
-                const float x0 = xs[j];
-                const float x1 = xs[j + 8u];
-                const uchar gbyte = gb.qs[s * 8u + j];
-                const uchar ubyte = ub.qs[s * 8u + j];
-                gs = fma(float(kValuesFp4[gbyte & 0x0Fu]), x0, gs);
-                gs = fma(float(kValuesFp4[gbyte >> 4]),    x1, gs);
-                us = fma(float(kValuesFp4[ubyte & 0x0Fu]), x0, us);
-                us = fma(float(kValuesFp4[ubyte >> 4]),    x1, us);
-            }
-            g_acc = fma(gs, gd, g_acc);
-            u_acc = fma(us, ud, u_acc);
-        }
+        g_acc = fma(nvfp4_subblock_dot(gq[0], gq[1], xb4 +  0u), ue4m3_half_to_f32(gd4.x), g_acc);
+        u_acc = fma(nvfp4_subblock_dot(uq[0], uq[1], xb4 +  0u), ue4m3_half_to_f32(ud4.x), u_acc);
+        g_acc = fma(nvfp4_subblock_dot(gq[2], gq[3], xb4 +  4u), ue4m3_half_to_f32(gd4.y), g_acc);
+        u_acc = fma(nvfp4_subblock_dot(uq[2], uq[3], xb4 +  4u), ue4m3_half_to_f32(ud4.y), u_acc);
+        g_acc = fma(nvfp4_subblock_dot(gq[4], gq[5], xb4 +  8u), ue4m3_half_to_f32(gd4.z), g_acc);
+        u_acc = fma(nvfp4_subblock_dot(uq[4], uq[5], xb4 +  8u), ue4m3_half_to_f32(ud4.z), u_acc);
+        g_acc = fma(nvfp4_subblock_dot(gq[6], gq[7], xb4 + 12u), ue4m3_half_to_f32(gd4.w), g_acc);
+        u_acc = fma(nvfp4_subblock_dot(uq[6], uq[7], xb4 + 12u), ue4m3_half_to_f32(ud4.w), u_acc);
     }
 
     g_acc = simd_sum(g_acc) * s_gate;
@@ -93,8 +117,8 @@ kernel void nvfp4_moe_gate_up_swiglu(
 }
 
 // Kernel 2: Fused Down projection + weighted router combine + plain shared expert add.
-// Eliminates exp_parts[8 * 2048] intermediate writes completely!
-// Dispatch: grid = (n_embd / 4, 1, 1), threadgroup = (128, 1, 1) -> 4 simdgroups (1 output feature per simdgroup)
+// Each lane loads ONLY its own 1-byte scale + 8-byte qs (eliminates 4x redundant struct overfetch!).
+// Dispatch: grid = (n_embd / 4, 1, 1), threadgroup = (128, 1, 1)
 kernel void nvfp4_moe_down_combine(
     device const uchar*     experts_base [[buffer(0)]],
     device const float*     ff_act       [[buffer(1)]], // [8 * 512]
@@ -110,12 +134,12 @@ kernel void nvfp4_moe_down_combine(
     const uint row = tgid.x * 4u + simd_id;
     if (row >= p.n_embd) return;
 
-    const uint nb_down = p.n_ff / 64u; // 8 blocks
+    const uint nb_down = p.n_ff >> 6; // 8 blocks
     const uint down_row_bytes = nb_down * 36u;
-    const uint64_t gu_mat_bytes = uint64_t(p.n_ff) * (p.n_embd / 64u) * 36u;
+    const uint64_t gu_mat_bytes = uint64_t(p.n_ff) * (p.n_embd >> 6) * 36u;
     const uint64_t down_mat_bytes = uint64_t(p.n_embd) * down_row_bytes;
 
-    // 32 lanes divide across (8 blocks x 4 sub-blocks = 32 sub-blocks!) -> PERFECT 1:1 lane mapping!
+    // 32 lanes divide across (8 blocks x 4 sub-blocks = 32 sub-blocks!)
     const uint b = simd_lane >> 2;  // 0..7
     const uint s = simd_lane & 3u;  // 0..3
 
@@ -127,18 +151,12 @@ kernel void nvfp4_moe_down_combine(
         device const float* trailer = (device const float*)(blob + 2u * gu_mat_bytes + down_mat_bytes);
         const float s_down = trailer[2];
 
-        device const BlockNvfp4* d_row = (device const BlockNvfp4*)(blob + 2u * gu_mat_bytes + uint64_t(row) * down_row_bytes);
-        const BlockNvfp4 db = d_row[b];
-        const float d = ue4m3_half_to_f32(db.d[s]);
-        device const float* xs = ff_act + e * p.n_ff + b * 64u + s * 16u;
+        device const uchar* blk_ptr = blob + 2u * gu_mat_bytes + uint64_t(row) * down_row_bytes + b * 36u;
+        const float d = ue4m3_half_to_f32(blk_ptr[s]);
+        device const uint32_t* q_ptr = (device const uint32_t*)(blk_ptr + 4u + s * 8u);
+        device const float4* xs4 = (device const float4*)(ff_act + e * p.n_ff + b * 64u + s * 16u);
 
-        float sub_sum = 0.0f;
-        #pragma unroll
-        for (uint j = 0u; j < 8u; ++j) {
-            const uchar byte = db.qs[s * 8u + j];
-            sub_sum = fma(float(kValuesFp4[byte & 0x0Fu]), xs[j],      sub_sum);
-            sub_sum = fma(float(kValuesFp4[byte >> 4]),    xs[j + 8u], sub_sum);
-        }
+        const float sub_sum = nvfp4_subblock_dot(q_ptr[0], q_ptr[1], xs4);
         const float exp_val = simd_sum(sub_sum * d) * s_down;
         total_acc = fma(exp_val, rw, total_acc);
     }
