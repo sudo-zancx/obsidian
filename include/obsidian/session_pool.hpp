@@ -15,6 +15,9 @@ struct SessionSlot {
     std::unique_ptr<SessionHandle> handle;
     std::vector<int32_t> cached_tokens;
     std::vector<std::pair<int, uint64_t>> cached_media; // (token_pos, media_hash)
+    // Prefix checkpoints: [0] = system prompt end, [1] = last completed turn end (pre-decode)
+    std::vector<int32_t> ckpt_tokens[2];
+    std::vector<std::pair<int, uint64_t>> ckpt_media[2];
     uint64_t last_used_seq = 0;
 };
 
@@ -22,6 +25,7 @@ struct SlotMatch {
     int slot_id = 0;
     size_t matched_prefix = 0;
     bool needed_reset = false;
+    bool used_checkpoint = false;
 };
 
 // Pure prefix-matching & LRU slot selection helper (unit-testable without a loaded model)
@@ -97,46 +101,115 @@ public:
         const std::vector<int32_t>& prompt_tokens,
         const std::vector<std::pair<int, uint64_t>>& media_tags = {})
     {
+        auto media_compatible = [&](const std::vector<std::pair<int, uint64_t>>& cached_m, size_t cached_len) -> bool {
+            for (const auto& cm : cached_m) {
+                bool found = false;
+                for (const auto& nm : media_tags) {
+                    if (nm.first == cm.first && nm.second == cm.second) { found = true; break; }
+                }
+                if (!found) return false;
+            }
+            for (const auto& nm : media_tags) {
+                if (static_cast<size_t>(nm.first) < cached_len) {
+                    bool found = false;
+                    for (const auto& cm : cached_m) {
+                        if (cm.first == nm.first && cm.second == nm.second) { found = true; break; }
+                    }
+                    if (!found) return false;
+                }
+            }
+            return true;
+        };
+
+        auto is_full_prefix = [&](const std::vector<int32_t>& ct) -> bool {
+            if (ct.empty() || ct.size() >= prompt_tokens.size()) return false;
+            for (size_t j = 0; j < ct.size(); ++j) {
+                if (ct[j] != prompt_tokens[j]) return false;
+            }
+            return true;
+        };
+
+        // 1. Search across ALL slots for the longest exact prefix: live state OR saved checkpoints [0, 1]
+        int best_slot = -1;
+        int best_ckpt = -1; // -1 = live, 0 = system ckpt, 1 = turn ckpt
+        size_t best_prefix = 0;
+        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+            const auto& s = slots_[static_cast<size_t>(i)];
+            if (media_compatible(s.cached_media, s.cached_tokens.size()) && is_full_prefix(s.cached_tokens)) {
+                if (s.cached_tokens.size() > best_prefix) {
+                    best_prefix = s.cached_tokens.size();
+                    best_slot = i;
+                    best_ckpt = -1;
+                }
+            }
+            for (int k = 0; k < 2; ++k) {
+                if (media_compatible(s.ckpt_media[k], s.ckpt_tokens[k].size()) && is_full_prefix(s.ckpt_tokens[k])) {
+                    if (s.ckpt_tokens[k].size() > best_prefix) {
+                        best_prefix = s.ckpt_tokens[k].size();
+                        best_slot = i;
+                        best_ckpt = k;
+                    }
+                }
+            }
+        }
+
+        if (best_slot >= 0) {
+            auto& sl = slots_[static_cast<size_t>(best_slot)];
+            bool restored = false;
+            if (best_ckpt >= 0) {
+                if (sl.handle->restore_checkpoint(best_ckpt, static_cast<int>(best_prefix))) {
+                    sl.cached_tokens = sl.ckpt_tokens[best_ckpt];
+                    sl.cached_media  = sl.ckpt_media[best_ckpt];
+                    restored = true;
+                } else {
+                    best_slot = -1;
+                }
+            }
+            if (best_slot >= 0) {
+                sl.last_used_seq = ++seq_counter_;
+                return {best_slot, best_prefix, false, restored};
+            }
+        }
+
+        // 2. Otherwise fall back to empty slot or LRU eviction
         std::vector<std::vector<int32_t>> toks;
         std::vector<uint64_t> lru;
         toks.reserve(slots_.size());
         lru.reserve(slots_.size());
         for (const auto& s : slots_) {
-            // Only allow prefix reuse if every cached media tag in the slot matches the incoming request
-            bool media_ok = true;
-            for (const auto& cm : s.cached_media) {
-                bool found = false;
-                for (const auto& nm : media_tags) {
-                    if (nm.first == cm.first && nm.second == cm.second) { found = true; break; }
-                }
-                if (!found) { media_ok = false; break; }
-            }
-            if (media_ok) {
-                // Also reject if incoming request places a new image inside the slot's cached token range
-                for (const auto& nm : media_tags) {
-                    if (static_cast<size_t>(nm.first) < s.cached_tokens.size()) {
-                        bool found = false;
-                        for (const auto& cm : s.cached_media) {
-                            if (cm.first == nm.first && cm.second == nm.second) { found = true; break; }
-                        }
-                        if (!found) { media_ok = false; break; }
-                    }
-                }
-            }
-            if (media_ok) toks.push_back(s.cached_tokens);
-            else toks.emplace_back();
+            toks.emplace_back();
             lru.push_back(s.last_used_seq);
         }
-        SlotMatch m = select_best_slot(toks, lru, prompt_tokens);
-        auto& sl = slots_[static_cast<size_t>(m.slot_id)];
-        if (m.needed_reset || (m.matched_prefix == 0 && !sl.cached_tokens.empty())) {
+        // Check empty slot first
+        int pick = -1;
+        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+            if (slots_[static_cast<size_t>(i)].cached_tokens.empty()) { pick = i; break; }
+        }
+        bool need_reset = false;
+        if (pick < 0) {
+            pick = 0;
+            uint64_t min_seq = slots_[0].last_used_seq;
+            for (int i = 1; i < static_cast<int>(slots_.size()); ++i) {
+                if (slots_[static_cast<size_t>(i)].last_used_seq < min_seq) {
+                    min_seq = slots_[static_cast<size_t>(i)].last_used_seq;
+                    pick = i;
+                }
+            }
+            need_reset = true;
+        }
+        auto& sl = slots_[static_cast<size_t>(pick)];
+        if (need_reset || !sl.cached_tokens.empty()) {
             sl.handle->reset();
             sl.cached_tokens.clear();
             sl.cached_media.clear();
-            m.needed_reset = true;
+            for (int k = 0; k < 2; ++k) {
+                sl.ckpt_tokens[k].clear();
+                sl.ckpt_media[k].clear();
+            }
+            need_reset = true;
         }
         sl.last_used_seq = ++seq_counter_;
-        return m;
+        return {pick, 0, need_reset, false};
     }
 
     void reset_all() {
@@ -144,6 +217,10 @@ public:
             if (sl.handle) sl.handle->reset();
             sl.cached_tokens.clear();
             sl.cached_media.clear();
+            for (int k = 0; k < 2; ++k) {
+                sl.ckpt_tokens[k].clear();
+                sl.ckpt_media[k].clear();
+            }
             sl.last_used_seq = 0;
         }
     }

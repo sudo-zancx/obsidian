@@ -41,6 +41,9 @@ struct SessionHandle {
     virtual int  current_pos() const = 0;
     virtual int  kv_capacity() const = 0;
     virtual uint64_t kv_bytes_used() const = 0;
+    // Fast GPU-to-GPU checkpoint save/restore for recurrent GDN + PLE + QSA state (ckpt_id: 0=system, 1=turn)
+    virtual bool save_checkpoint(int /*ckpt_id*/) { return false; }
+    virtual bool restore_checkpoint(int /*ckpt_id*/, int /*target_pos*/) { return false; }
 };
 
 struct StepStats {

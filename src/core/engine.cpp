@@ -326,6 +326,10 @@ bool ObsidianEngine::generate_multimodal(
         sl.handle->reset();
         sl.cached_tokens.clear();
         sl.cached_media.clear();
+        for (int k = 0; k < 2; ++k) {
+            sl.ckpt_tokens[k].clear();
+            sl.ckpt_media[k].clear();
+        }
         if (dflash2_.loaded()) dflash2_.reset();
         if (dflash2_gpu_) backend_->reset_dflash2_gpu();
         dflash2_slot_id_ = -1;
@@ -337,8 +341,8 @@ bool ObsidianEngine::generate_multimodal(
         return false;
     };
 
-    // Reset DFlash2 ring if we switched slots or evicted a slot
-    if (match.needed_reset || match.slot_id != dflash2_slot_id_) {
+    // Reset DFlash2 ring if we switched slots, evicted a slot, or restored a prefix checkpoint
+    if (match.needed_reset || match.used_checkpoint || match.slot_id != dflash2_slot_id_) {
         if (dflash2_.loaded()) dflash2_.reset();
         if (dflash2_gpu_) backend_->reset_dflash2_gpu();
         dflash2_slot_id_ = match.slot_id;
@@ -347,39 +351,112 @@ bool ObsidianEngine::generate_multimodal(
     const bool spec_on = use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 1;
     const int n_new = static_cast<int>(prompt_tokens.size() - common);
 
+    // Identify natural chat-turn checkpoint boundaries (<|im_end|>) for instant multi-turn & system-prompt reuse
+    const int32_t im_end = tokenizer_.im_end_id();
+    size_t sys_ckpt_pos = 0;
+    size_t turn_ckpt_pos = 0;
+    if (im_end >= 0 && prompt_tokens.size() > 64) {
+        for (size_t i = 0; i + 4 < prompt_tokens.size(); ++i) {
+            if (prompt_tokens[i] == im_end) {
+                const size_t boundary = i + 1;
+                if (sys_ckpt_pos == 0 && boundary >= 256) {
+                    sys_ckpt_pos = boundary;
+                }
+                turn_ckpt_pos = boundary;
+            }
+        }
+    }
+
+    // Build ordered prefill segments ending at sys_ckpt_pos (ckpt 0), turn_ckpt_pos (ckpt 1), and prompt end
+    struct PrefillSeg { size_t end_pos; int save_ckpt; };
+    std::vector<PrefillSeg> segs;
+    size_t cur_pos = common;
+    if (sys_ckpt_pos > cur_pos && sys_ckpt_pos < prompt_tokens.size() &&
+        (sl.ckpt_tokens[0].size() != sys_ckpt_pos)) {
+        segs.push_back({sys_ckpt_pos, 0});
+        cur_pos = sys_ckpt_pos;
+    }
+    if (turn_ckpt_pos > cur_pos && turn_ckpt_pos < prompt_tokens.size() &&
+        (turn_ckpt_pos - common) >= 8) {
+        segs.push_back({turn_ckpt_pos, 1});
+        cur_pos = turn_ckpt_pos;
+    }
+    if (cur_pos < prompt_tokens.size()) {
+        segs.push_back({prompt_tokens.size(), -1});
+    }
+
     std::vector<float> tap_buf;
-    TapCapture prompt_taps{};
     int tap_rows = 0;
+    int tap_collected = 0;
+    const size_t tap_stride = spec_on ? static_cast<size_t>(dflash2_.tap_dim()) : 0;
+    size_t tap_global_start = prompt_tokens.size();
     if (spec_on) {
         dflash2_.note_context_tokens(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()));
         tap_rows = std::min(n_new, dflash2_.config().window);
-        tap_buf.resize(static_cast<size_t>(tap_rows) * static_cast<size_t>(dflash2_.tap_dim()));
-        prompt_taps.target_layers = dflash2_.config().target_layers.data();
-        prompt_taps.n_targets = dflash2_.tap_count();
-        prompt_taps.out_taps = tap_buf.data();
-        prompt_taps.max_rows = tap_rows;
-        prompt_taps.gpu_only = false;
+        tap_global_start = prompt_tokens.size() - static_cast<size_t>(tap_rows);
+        tap_buf.resize(static_cast<size_t>(tap_rows) * tap_stride);
     }
 
     const auto t_pp0 = std::chrono::steady_clock::now();
-    if (!backend_->forward_prompt(
-            *sl.handle,
-            prompt_tokens.data() + common,
-            n_new,
-            static_cast<int>(common),
-            logits_.data(),
-            nullptr,
-            err,
-            spec_on ? &prompt_taps : nullptr,
-            visual_spans.empty() ? nullptr : visual_spans.data(),
-            static_cast<int>(visual_spans.size()))) {
-        return fail_and_recover();
+    size_t seg_start = common;
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const size_t seg_end = segs[si].end_pos;
+        const int seg_n = static_cast<int>(seg_end - seg_start);
+        const bool is_last_seg = (si + 1 == segs.size());
+
+        std::vector<float> seg_taps_buf;
+        TapCapture seg_taps{};
+        const TapCapture* tap_ptr = nullptr;
+        int want_tail = 0;
+        if (spec_on && seg_end > tap_global_start) {
+            const size_t ov_start = std::max(seg_start, tap_global_start);
+            want_tail = static_cast<int>(seg_end - ov_start);
+            seg_taps_buf.resize(static_cast<size_t>(want_tail) * tap_stride);
+            seg_taps.target_layers = dflash2_.config().target_layers.data();
+            seg_taps.n_targets = dflash2_.tap_count();
+            seg_taps.out_taps = seg_taps_buf.data();
+            seg_taps.max_rows = want_tail;
+            seg_taps.gpu_only = false;
+            tap_ptr = &seg_taps;
+        }
+
+        if (!backend_->forward_prompt(
+                *sl.handle,
+                prompt_tokens.data() + seg_start,
+                seg_n,
+                static_cast<int>(seg_start),
+                is_last_seg ? logits_.data() : nullptr,
+                nullptr,
+                err,
+                tap_ptr,
+                visual_spans.empty() ? nullptr : visual_spans.data(),
+                static_cast<int>(visual_spans.size()))) {
+            return fail_and_recover();
+        }
+        if (tap_ptr && want_tail > 0) {
+            const size_t dst_row = std::max(seg_start, tap_global_start) - tap_global_start;
+            std::memcpy(tap_buf.data() + dst_row * tap_stride,
+                        seg_taps_buf.data(),
+                        static_cast<size_t>(want_tail) * tap_stride * sizeof(float));
+            tap_collected += want_tail;
+        }
+        if (segs[si].save_ckpt >= 0) {
+            const int cid = segs[si].save_ckpt;
+            if (sl.handle->save_checkpoint(cid)) {
+                sl.ckpt_tokens[cid].assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(seg_end));
+                sl.ckpt_media[cid].clear();
+                for (const auto& mt : media_tags) {
+                    if (static_cast<size_t>(mt.first) < seg_end) sl.ckpt_media[cid].push_back(mt);
+                }
+            }
+        }
+        seg_start = seg_end;
     }
     out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pp0).count();
     sl.cached_tokens = prompt_tokens;
     sl.cached_media = media_tags;
 
-    if (spec_on && tap_rows > 0) {
+    if (spec_on && tap_collected > 0 && tap_rows > 0) {
         const auto td0 = std::chrono::steady_clock::now();
         if (dflash2_gpu_) {
             std::string gerr;

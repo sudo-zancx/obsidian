@@ -147,6 +147,24 @@ struct IdxSelectParams {
     int32_t top_k;
 };
 
+struct BatchedIdxScoreParams {
+    int32_t  pos0;
+    uint32_t T;
+    int32_t  top_k;
+    uint32_t score_stride;
+};
+
+struct BatchedQsaAttnParams {
+    uint32_t T;
+    int32_t  pos0;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t top_k;
+    uint32_t kv_fmt;
+    float    scale;
+};
+
 struct QsaAttnParams {
     uint32_t n_heads;
     uint32_t n_kv_heads;
@@ -443,8 +461,24 @@ struct MetalQsaState {
 
 struct MetalSession : public SessionHandle {
     ModelConfig cfg;
+    id<MTLDevice> dev_ref = nil;
+    id<MTLCommandQueue> queue_ref = nil;
     int cur_pos = 0;
     int32_t ple_prev[2] = {-1, -1};
+
+    // Lazy-allocated GPU prefix checkpoints: [0]=system prompt end, [1]=last turn end (~63 MiB each, 0.14ms blit!)
+    struct PrefixCkpt {
+        bool allocated = false;
+        int32_t ple_prev[2] = {-1, -1};
+        std::vector<id<MTLBuffer>> gdn_state;
+        std::vector<id<MTLBuffer>> gdn_conv;
+        std::vector<id<MTLBuffer>> qsa_tail;
+        std::vector<id<MTLBuffer>> qsa_dead;
+        id<MTLBuffer> ple_hist = nil;
+    };
+    PrefixCkpt ckpt[2];
+    id<MTLBuffer> idx_scores_b = nil;
+    uint32_t idx_scores_b_stride = 0;
 
     // Per-layer persistent states
     std::vector<id<MTLBuffer>> gdn_state; // [30] of [128 * 32 * 128 * 4]
@@ -480,7 +514,9 @@ struct MetalSession : public SessionHandle {
     id<MTLBuffer> logits_buf = nil; // [8 * vocab_size * 4] for batched verify (or 1 row for decode)
     id<MTLBuffer> taps_buf = nil;   // [kMaxBatch * 8 * n_embd * 4]
 
-    bool init(id<MTLDevice> dev, const ModelConfig& c, int max_ctx, KvFormat kv_fmt, int init_cells) {
+    bool init(id<MTLDevice> dev, id<MTLCommandQueue> queue, const ModelConfig& c, int max_ctx, KvFormat kv_fmt, int init_cells) {
+        dev_ref = dev;
+        queue_ref = queue;
         cfg = c;
         const int n_gdn = cfg.n_gdn_layers();
         const int n_qsa = cfg.n_qsa_layers();
@@ -549,13 +585,13 @@ struct MetalSession : public SessionHandle {
         gdn_beta  = alloc_shared(dev, B * static_cast<uint64_t>(cfg.ssm_v_heads) * 4, "gdn_beta");
 
         q_full     = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_heads) * 2 * cfg.head_dim * 4, "q_full");
-        q_cur      = alloc_shared(dev, static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim * 4, "q_cur");
+        q_cur      = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim * 4, "q_cur");
         k_cur      = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * 4, "k_cur");
         v_cur      = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * 4, "v_cur");
         idx_raw    = alloc_shared(dev, B * static_cast<uint64_t>(cfg.idx_dim) * 4, "idx_raw");
-        idx_q      = alloc_shared(dev, static_cast<uint64_t>(cfg.idx_heads) * cfg.idx_dim * 4, "idx_q");
+        idx_q      = alloc_shared(dev, B * static_cast<uint64_t>(cfg.idx_heads) * cfg.idx_dim * 4, "idx_q");
         idx_scores = alloc_shared(dev, static_cast<uint64_t>(max_ctx / 4 + 4) * 4, "idx_scores");
-        sel_ids    = alloc_shared(dev, static_cast<uint64_t>(cfg.idx_top_k) * 4, "sel_ids");
+        sel_ids    = alloc_shared(dev, B * static_cast<uint64_t>(cfg.idx_top_k) * 4, "sel_ids");
         attn_out   = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim * 4, "attn_out");
 
         router_logits = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts) * 4, "router_logits");
@@ -591,6 +627,90 @@ struct MetalSession : public SessionHandle {
         for (auto b : gdn_conv)  std::memset(b.contents, 0, b.length);
         for (auto& q : qsa)      q.reset();
         if (ple_hist) std::memset(ple_hist.contents, 0, ple_hist.length);
+    }
+
+    bool ensure_idx_scores_b(uint32_t need_stride) {
+        if (idx_scores_b && idx_scores_b_stride >= need_stride) return true;
+        uint32_t ns = std::max<uint32_t>(need_stride, 2048u);
+        ns = ((ns + 255u) / 256u) * 256u;
+        id<MTLBuffer> nb = alloc_shared(dev_ref, static_cast<uint64_t>(kMaxBatch) * ns * 4ull, "idx_scores_b");
+        if (!nb) return false;
+        idx_scores_b = nb;
+        idx_scores_b_stride = ns;
+        return true;
+    }
+
+    bool save_checkpoint(int ckpt_id) override {
+        @autoreleasepool {
+            if (ckpt_id < 0 || ckpt_id >= 2 || !dev_ref || !queue_ref) return false;
+            auto& ck = ckpt[ckpt_id];
+            const size_t n_gdn = gdn_state.size();
+            const size_t n_qsa = qsa.size();
+            if (!ck.allocated) {
+                ck.gdn_state.resize(n_gdn);
+                ck.gdn_conv.resize(n_gdn);
+                ck.qsa_tail.resize(n_qsa);
+                ck.qsa_dead.resize(n_qsa);
+                for (size_t i = 0; i < n_gdn; ++i) {
+                    ck.gdn_state[i] = alloc_shared(dev_ref, gdn_state[i].length, "ckpt_gdn_state");
+                    ck.gdn_conv[i]  = alloc_shared(dev_ref, gdn_conv[i].length,  "ckpt_gdn_conv");
+                    if (!ck.gdn_state[i] || !ck.gdn_conv[i]) return false;
+                }
+                for (size_t i = 0; i < n_qsa; ++i) {
+                    ck.qsa_tail[i] = alloc_shared(dev_ref, qsa[i].idx_tail.length, "ckpt_qsa_tail");
+                    ck.qsa_dead[i] = alloc_shared(dev_ref, qsa[i].idx_dead.length, "ckpt_qsa_dead");
+                    if (!ck.qsa_tail[i] || !ck.qsa_dead[i]) return false;
+                }
+                ck.ple_hist = alloc_shared(dev_ref, ple_hist.length, "ckpt_ple_hist");
+                if (!ck.ple_hist) return false;
+                ck.allocated = true;
+            }
+            ck.ple_prev[0] = ple_prev[0];
+            ck.ple_prev[1] = ple_prev[1];
+            id<MTLCommandBuffer> cb = [queue_ref commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (size_t i = 0; i < n_gdn; ++i) {
+                [blit copyFromBuffer:gdn_state[i] sourceOffset:0 toBuffer:ck.gdn_state[i] destinationOffset:0 size:gdn_state[i].length];
+                [blit copyFromBuffer:gdn_conv[i]  sourceOffset:0 toBuffer:ck.gdn_conv[i]  destinationOffset:0 size:gdn_conv[i].length];
+            }
+            for (size_t i = 0; i < n_qsa; ++i) {
+                [blit copyFromBuffer:qsa[i].idx_tail sourceOffset:0 toBuffer:ck.qsa_tail[i] destinationOffset:0 size:qsa[i].idx_tail.length];
+                [blit copyFromBuffer:qsa[i].idx_dead sourceOffset:0 toBuffer:ck.qsa_dead[i] destinationOffset:0 size:qsa[i].idx_dead.length];
+            }
+            [blit copyFromBuffer:ple_hist sourceOffset:0 toBuffer:ck.ple_hist destinationOffset:0 size:ple_hist.length];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            return cb.status != MTLCommandBufferStatusError;
+        }
+    }
+
+    bool restore_checkpoint(int ckpt_id, int target_pos) override {
+        @autoreleasepool {
+            if (ckpt_id < 0 || ckpt_id >= 2 || !ckpt[ckpt_id].allocated || !queue_ref) return false;
+            auto& ck = ckpt[ckpt_id];
+            const size_t n_gdn = gdn_state.size();
+            const size_t n_qsa = qsa.size();
+            id<MTLCommandBuffer> cb = [queue_ref commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (size_t i = 0; i < n_gdn; ++i) {
+                [blit copyFromBuffer:ck.gdn_state[i] sourceOffset:0 toBuffer:gdn_state[i] destinationOffset:0 size:gdn_state[i].length];
+                [blit copyFromBuffer:ck.gdn_conv[i]  sourceOffset:0 toBuffer:gdn_conv[i]  destinationOffset:0 size:gdn_conv[i].length];
+            }
+            for (size_t i = 0; i < n_qsa; ++i) {
+                [blit copyFromBuffer:ck.qsa_tail[i] sourceOffset:0 toBuffer:qsa[i].idx_tail destinationOffset:0 size:qsa[i].idx_tail.length];
+                [blit copyFromBuffer:ck.qsa_dead[i] sourceOffset:0 toBuffer:qsa[i].idx_dead destinationOffset:0 size:qsa[i].idx_dead.length];
+            }
+            [blit copyFromBuffer:ck.ple_hist sourceOffset:0 toBuffer:ple_hist destinationOffset:0 size:ple_hist.length];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return false;
+            ple_prev[0] = ck.ple_prev[0];
+            ple_prev[1] = ck.ple_prev[1];
+            cur_pos = target_pos;
+            return true;
+        }
     }
 
     int current_pos() const override { return cur_pos; }
@@ -759,6 +879,9 @@ public:
             if (!make_pso("qsa_indexer_score",        pso_idx_score_))    return false;
             if (!make_pso("qsa_indexer_select_topk",  pso_idx_select_))   return false;
             if (!make_pso("qsa_decode_attn_gqa",      pso_qsa_attn_))     return false;
+            if (!make_pso("qsa_indexer_score_batched",       pso_idx_score_b_))  return false;
+            if (!make_pso("qsa_indexer_select_topk_batched", pso_idx_select_b_)) return false;
+            if (!make_pso("qsa_prefill_attn_gqa",            pso_qsa_attn_b_))   return false;
             if (!make_pso("router_softmax_topk8",     pso_router_))       return false;
             if (!make_pso("swiglu_inplace",           pso_swiglu_))       return false;
             if (!make_pso("shared_expert_scalar_gate",pso_shexp_gate_))   return false;
@@ -833,7 +956,7 @@ public:
     std::unique_ptr<SessionHandle> create_session(int max_ctx, KvFormat kv_fmt, std::string& err) override {
         @autoreleasepool {
             auto s = std::make_unique<MetalSession>();
-            if (!s->init(dev_, model_->config(), max_ctx, kv_fmt, model_->plan().kv_initial_cells)) {
+            if (!s->init(dev_, queue_, model_->config(), max_ctx, kv_fmt, model_->plan().kv_initial_cells)) {
                 err = "failed to allocate Metal session buffers";
                 return nullptr;
             }
@@ -1281,27 +1404,21 @@ public:
                         enc = [cb computeCommandEncoder];
                     }
 
-                    for (int t = 0; t < T; ++t) {
-                        const int cur_p = pos0 + t;
-                        const uint64_t off_h   = static_cast<uint64_t>(t) * H * 4;
-                        const uint64_t off_kv  = static_cast<uint64_t>(t) * cfg.n_kv_heads * cfg.head_dim * 4;
-                        const uint64_t off_qf  = static_cast<uint64_t>(t) * cfg.n_heads * 2 * cfg.head_dim * 4;
-                        const uint64_t off_ao  = static_cast<uint64_t>(t) * cfg.n_heads * cfg.head_dim * 4;
-                        const uint64_t off_idx = static_cast<uint64_t>(t) * cfg.idx_dim * 4;
-
+                    if (T == 1) {
+                        const int cur_p = pos0;
                         NormRopeParams krp{lw.attn_k_norm.section_off, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
                                            uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.head_dim)};
-                        [enc setBuffer:s.k_cur    offset:off_kv atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                        [enc setBuffer:s.k_cur    offset:off_kv atIndex:2];
+                        [enc setBuffer:s.k_cur    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.k_cur    offset:0 atIndex:2];
                         [enc setBytes:&krp length:sizeof(krp) atIndex:3];
                         dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_kv_heads, 1, 1), MTLSizeMake(256, 1, 1));
 
                         KvAppendParams kap{cur_p, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
-                        [enc setBuffer:s.k_cur   offset:off_kv atIndex:0];
-                        [enc setBuffer:s.v_cur   offset:off_kv atIndex:1];
-                        [enc setBuffer:qs.k_pool offset:0      atIndex:2];
-                        [enc setBuffer:qs.v_pool offset:0      atIndex:3];
+                        [enc setBuffer:s.k_cur   offset:0 atIndex:0];
+                        [enc setBuffer:s.v_cur   offset:0 atIndex:1];
+                        [enc setBuffer:qs.k_pool offset:0 atIndex:2];
+                        [enc setBuffer:qs.v_pool offset:0 atIndex:3];
                         [enc setBytes:&kap length:sizeof(kap) atIndex:4];
                         if (qs.kv_fmt == KvFormat::FP16) {
                             dispatch(pso_kv_app_fp16_, MTLSizeMake(1, cfg.n_kv_heads, 1), MTLSizeMake(256, 1, 1));
@@ -1310,19 +1427,19 @@ public:
                         }
 
                         IdxAppendParams iap{lw.idx_k_norm.section_off, cur_p, cfg.rope_theta, cfg.rms_eps};
-                        [enc setBuffer:s.idx_raw    offset:off_idx atIndex:0];
-                        [enc setBuffer:buf_dense_   offset:0       atIndex:1];
-                        [enc setBuffer:qs.idx_tail  offset:0       atIndex:2];
-                        [enc setBuffer:qs.idx_dead  offset:0       atIndex:3];
-                        [enc setBuffer:qs.idx_pooled offset:0      atIndex:4];
+                        [enc setBuffer:s.idx_raw    offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_   offset:0 atIndex:1];
+                        [enc setBuffer:qs.idx_tail  offset:0 atIndex:2];
+                        [enc setBuffer:qs.idx_dead  offset:0 atIndex:3];
+                        [enc setBuffer:qs.idx_pooled offset:0 atIndex:4];
                         [enc setBytes:&iap length:sizeof(iap) atIndex:5];
                         dispatch(pso_idx_append_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
 
                         NormRopeParams qrp{lw.attn_q_norm.section_off, uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
                                            uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(2 * cfg.head_dim)};
-                        [enc setBuffer:s.q_full   offset:off_qf atIndex:0];
-                        [enc setBuffer:buf_dense_ offset:0      atIndex:1];
-                        [enc setBuffer:s.q_cur    offset:0      atIndex:2];
+                        [enc setBuffer:s.q_full   offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.q_cur    offset:0 atIndex:2];
                         [enc setBytes:&qrp length:sizeof(qrp) atIndex:3];
                         dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
 
@@ -1331,7 +1448,7 @@ public:
                         uint32_t use_ids = 0u;
 
                         if (n_kv > cfg.idx_top_k) {
-                            enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, off_h, s.idx_q, 0, 1);
+                            enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, 0, s.idx_q, 0, 1);
                             NormRopeParams iqrp{lw.idx_q_norm.section_off, uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
                                                 uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.idx_dim)};
                             [enc setBuffer:s.idx_q    offset:0 atIndex:0];
@@ -1349,7 +1466,6 @@ public:
                             [enc setBytes:&isp length:sizeof(isp) atIndex:4];
                             dispatch(pso_idx_score_, MTLSizeMake((n_bid + 4) / 4, 1, 1), MTLSizeMake(128, 1, 1));
 
-                            // Pure GPU Radix Top-2048 Select (ZERO CPU sync even at 1M context!)
                             IdxSelectParams selp{n_kv, n_bid + 1, cfg.idx_top_k};
                             [enc setBuffer:s.idx_scores offset:0 atIndex:0];
                             [enc setBuffer:s.sel_ids    offset:0 atIndex:1];
@@ -1363,14 +1479,109 @@ public:
                         QsaAttnParams ap{uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
                                          n_sel, (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u, use_ids,
                                          1.0f / std::sqrt(float(cfg.head_dim))};
-                        [enc setBuffer:s.q_cur    offset:0      atIndex:0];
-                        [enc setBuffer:s.q_full   offset:off_qf atIndex:1];
-                        [enc setBuffer:qs.k_pool  offset:0      atIndex:2];
-                        [enc setBuffer:qs.v_pool  offset:0      atIndex:3];
-                        [enc setBuffer:s.sel_ids  offset:0      atIndex:4];
-                        [enc setBuffer:s.attn_out offset:off_ao atIndex:5];
+                        [enc setBuffer:s.q_cur    offset:0 atIndex:0];
+                        [enc setBuffer:s.q_full   offset:0 atIndex:1];
+                        [enc setBuffer:qs.k_pool  offset:0 atIndex:2];
+                        [enc setBuffer:qs.v_pool  offset:0 atIndex:3];
+                        [enc setBuffer:s.sel_ids  offset:0 atIndex:4];
+                        [enc setBuffer:s.attn_out offset:0 atIndex:5];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         dispatch(pso_qsa_attn_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                    } else {
+                        // 32-Core Parallel Batched QSA Prefill (all T tokens score, select & attend in parallel!)
+                        const bool need_indexer = (pos0 + T > cfg.idx_top_k);
+                        if (need_indexer) {
+                            enc_gemm_bf16(lw.idx_q_proj.section_off, H, uint32_t(cfg.idx_heads * cfg.idx_dim), s.mixed, 0, s.idx_q, 0, T);
+                        }
+                        for (int t = 0; t < T; ++t) {
+                            const int cur_p = pos0 + t;
+                            const uint64_t off_kv  = static_cast<uint64_t>(t) * cfg.n_kv_heads * cfg.head_dim * 4;
+                            const uint64_t off_qf  = static_cast<uint64_t>(t) * cfg.n_heads * 2 * cfg.head_dim * 4;
+                            const uint64_t off_qc  = static_cast<uint64_t>(t) * cfg.n_heads * cfg.head_dim * 4;
+                            const uint64_t off_idx = static_cast<uint64_t>(t) * cfg.idx_dim * 4;
+
+                            NormRopeParams krp{lw.attn_k_norm.section_off, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
+                                               uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.head_dim)};
+                            [enc setBuffer:s.k_cur    offset:off_kv atIndex:0];
+                            [enc setBuffer:buf_dense_ offset:0      atIndex:1];
+                            [enc setBuffer:s.k_cur    offset:off_kv atIndex:2];
+                            [enc setBytes:&krp length:sizeof(krp) atIndex:3];
+                            dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_kv_heads, 1, 1), MTLSizeMake(256, 1, 1));
+
+                            KvAppendParams kap{cur_p, uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim)};
+                            [enc setBuffer:s.k_cur   offset:off_kv atIndex:0];
+                            [enc setBuffer:s.v_cur   offset:off_kv atIndex:1];
+                            [enc setBuffer:qs.k_pool offset:0      atIndex:2];
+                            [enc setBuffer:qs.v_pool offset:0      atIndex:3];
+                            [enc setBytes:&kap length:sizeof(kap) atIndex:4];
+                            if (qs.kv_fmt == KvFormat::FP16) {
+                                dispatch(pso_kv_app_fp16_, MTLSizeMake(1, cfg.n_kv_heads, 1), MTLSizeMake(256, 1, 1));
+                            } else {
+                                dispatch(pso_kv_app_nvfp4_, MTLSizeMake(cfg.n_kv_heads, 2, 1), MTLSizeMake(256, 1, 1));
+                            }
+
+                            IdxAppendParams iap{lw.idx_k_norm.section_off, cur_p, cfg.rope_theta, cfg.rms_eps};
+                            [enc setBuffer:s.idx_raw    offset:off_idx atIndex:0];
+                            [enc setBuffer:buf_dense_   offset:0       atIndex:1];
+                            [enc setBuffer:qs.idx_tail  offset:0       atIndex:2];
+                            [enc setBuffer:qs.idx_dead  offset:0       atIndex:3];
+                            [enc setBuffer:qs.idx_pooled offset:0      atIndex:4];
+                            [enc setBytes:&iap length:sizeof(iap) atIndex:5];
+                            dispatch(pso_idx_append_, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
+
+                            NormRopeParams qrp{lw.attn_q_norm.section_off, uint32_t(cfg.n_heads), uint32_t(cfg.head_dim),
+                                               uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(2 * cfg.head_dim)};
+                            [enc setBuffer:s.q_full   offset:off_qf atIndex:0];
+                            [enc setBuffer:buf_dense_ offset:0      atIndex:1];
+                            [enc setBuffer:s.q_cur    offset:off_qc atIndex:2];
+                            [enc setBytes:&qrp length:sizeof(qrp) atIndex:3];
+                            dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+
+                            if (need_indexer && (cur_p + 1 > cfg.idx_top_k)) {
+                                const uint64_t off_iq = static_cast<uint64_t>(t) * cfg.idx_heads * cfg.idx_dim * 4;
+                                NormRopeParams iqrp{lw.idx_q_norm.section_off, uint32_t(cfg.idx_heads), uint32_t(cfg.idx_dim),
+                                                    uint32_t(cfg.rope_dim), cur_p, cfg.rope_theta, cfg.rms_eps, uint32_t(cfg.idx_dim)};
+                                [enc setBuffer:s.idx_q    offset:off_iq atIndex:0];
+                                [enc setBuffer:buf_dense_ offset:0      atIndex:1];
+                                [enc setBuffer:s.idx_q    offset:off_iq atIndex:2];
+                                [enc setBytes:&iqrp length:sizeof(iqrp) atIndex:3];
+                                dispatch(pso_qsa_norm_rope_, MTLSizeMake(cfg.idx_heads, 1, 1), MTLSizeMake(128, 1, 1));
+                            }
+                        }
+
+                        if (need_indexer) {
+                            const int n_bid_max = (pos0 + T) / 4;
+                            if (!s.ensure_idx_scores_b(static_cast<uint32_t>(n_bid_max + 2))) {
+                                [enc endEncoding];
+                                err = "failed to allocate batched indexer scores buffer";
+                                return false;
+                            }
+                            BatchedIdxScoreParams bisp{pos0, uint32_t(T), cfg.idx_top_k, s.idx_scores_b_stride};
+                            [enc setBuffer:qs.idx_pooled  offset:0 atIndex:0];
+                            [enc setBuffer:qs.idx_dead    offset:0 atIndex:1];
+                            [enc setBuffer:s.idx_q        offset:0 atIndex:2];
+                            [enc setBuffer:s.idx_scores_b offset:0 atIndex:3];
+                            [enc setBytes:&bisp length:sizeof(bisp) atIndex:4];
+                            dispatch(pso_idx_score_b_, MTLSizeMake((n_bid_max + 4) / 4, T, 1), MTLSizeMake(128, 1, 1));
+
+                            [enc setBuffer:s.idx_scores_b offset:0 atIndex:0];
+                            [enc setBuffer:s.sel_ids      offset:0 atIndex:1];
+                            [enc setBytes:&bisp length:sizeof(bisp) atIndex:2];
+                            dispatch(pso_idx_select_b_, MTLSizeMake(1, T, 1), MTLSizeMake(256, 1, 1));
+                        }
+
+                        BatchedQsaAttnParams bap{uint32_t(T), pos0, uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads),
+                                                 uint32_t(cfg.head_dim), uint32_t(cfg.idx_top_k),
+                                                 (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u,
+                                                 1.0f / std::sqrt(float(cfg.head_dim))};
+                        [enc setBuffer:s.q_cur    offset:0 atIndex:0];
+                        [enc setBuffer:s.q_full   offset:0 atIndex:1];
+                        [enc setBuffer:qs.k_pool  offset:0 atIndex:2];
+                        [enc setBuffer:qs.v_pool  offset:0 atIndex:3];
+                        [enc setBuffer:s.sel_ids  offset:0 atIndex:4];
+                        [enc setBuffer:s.attn_out offset:0 atIndex:5];
+                        [enc setBytes:&bap length:sizeof(bap) atIndex:6];
+                        dispatch(pso_qsa_attn_b_, MTLSizeMake(cfg.n_heads, T, 1), MTLSizeMake(256, 1, 1));
                     }
 
                     prof_flush(t_qsa_attn);
@@ -2443,6 +2654,9 @@ private:
     id<MTLComputePipelineState> pso_idx_score_ = nil;
     id<MTLComputePipelineState> pso_idx_select_ = nil;
     id<MTLComputePipelineState> pso_qsa_attn_ = nil;
+    id<MTLComputePipelineState> pso_idx_score_b_ = nil;
+    id<MTLComputePipelineState> pso_idx_select_b_ = nil;
+    id<MTLComputePipelineState> pso_qsa_attn_b_ = nil;
     id<MTLComputePipelineState> pso_router_ = nil;
     id<MTLComputePipelineState> pso_swiglu_ = nil;
     id<MTLComputePipelineState> pso_shexp_gate_ = nil;

@@ -400,8 +400,9 @@ kernel void qsa_decode_attn_gqa(
 
     const float qv = q_tg[tid];
     float acc = 0.0f;
-    float m_run = -INFINITY;
+    float m_run = -1e30f;
     float l_run = 0.0f;
+    bool first_valid = true;
 
     // Precompute NVFP4 block/sub-block indices for lane tid=0..255
     const uint blk_i = tid >> 6;         // 0..3
@@ -442,13 +443,14 @@ kernel void qsa_decode_attn_gqa(
                            + partials[4] + partials[5] + partials[6] + partials[7]) * p.scale;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Online softmax update
-        const float m_new = max(m_run, score);
-        const float alpha = (m_run == -INFINITY) ? 0.0f : exp(m_run - m_new);
+        // Online softmax update (fast-math safe, zero -INFINITY)
+        const float m_new = first_valid ? score : max(m_run, score);
+        const float alpha = first_valid ? 0.0f : exp(m_run - m_new);
         const float beta  = exp(score - m_new);
         acc   = fma(acc, alpha, vv * beta);
         l_run = fma(l_run, alpha, beta);
         m_run = m_new;
+        first_valid = false;
     }
 
     out_tg[tid] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
@@ -461,4 +463,261 @@ kernel void qsa_decode_attn_gqa(
     // Apply sigmoid output gate from q_full[head * 512 + 256 + tid]
     const float raw_g = q_full[head * 512u + 256u + tid];
     attn_out[head * 256u + tid] = out_tg[tid] * sigmoid_f32(raw_g);
+}
+
+// ============================================================================
+// 32-Core Parallel Batched QSA Prefill Kernels (T tokens in parallel!)
+// ============================================================================
+struct BatchedIdxScoreParams {
+    int32_t  pos0;
+    uint32_t T;
+    int32_t  top_k;
+    uint32_t score_stride; // >= (pos0 + T) / 4 + 2
+};
+
+// Dispatch: grid = ((n_bid_max + 4) / 4, T, 1), threadgroup = (128, 1, 1)
+kernel void qsa_indexer_score_batched(
+    device const float*             idx_pooled [[buffer(0)]],
+    device const float*             idx_dead   [[buffer(1)]],
+    device const float*             idx_q_b    [[buffer(2)]], // [T, 4 * 128]
+    device float*                   scores_b   [[buffer(3)]], // [T, score_stride]
+    constant BatchedIdxScoreParams& p          [[buffer(4)]],
+    uint3                           tgid       [[threadgroup_position_in_grid]],
+    uint                            lane       [[thread_index_in_simdgroup]],
+    uint                            sg         [[simdgroup_index_in_threadgroup]])
+{
+    const uint t = tgid.y;
+    if (t >= p.T) return;
+    const int n_kv = p.pos0 + int(t) + 1;
+    if (n_kv <= p.top_k) return;
+    const int n_bid = n_kv / 4;
+    const int b = int(tgid.x * 4u + sg);
+    if (b > n_bid) return;
+
+    device const float4* k4 = (device const float4*)((b == n_bid) ? idx_dead : (idx_pooled + uint64_t(b) * 128u));
+    const float4 kv = k4[lane];
+
+    device const float* q_row = idx_q_b + uint64_t(t) * (4u * 128u);
+    float total = 0.0f;
+    #pragma unroll
+    for (uint h = 0u; h < 4u; ++h) {
+        device const float4* q4 = (device const float4*)(q_row + h * 128u);
+        const float4 qv = q4[lane];
+        float d = simd_sum(dot(kv, qv));
+        if (d > 0.0f) total += d;
+    }
+    if (lane == 0u) {
+        if (b == n_bid && (n_kv % 4) != 0) total += 1e9f;
+        scores_b[uint64_t(t) * p.score_stride + uint64_t(b)] = total;
+    }
+}
+
+// Dispatch: grid = (1, T, 1), threadgroup = (256, 1, 1) -> all T tokens select top-2048 simultaneously!
+kernel void qsa_indexer_select_topk_batched(
+    device const float*             scores_b  [[buffer(0)]], // [T, score_stride]
+    device int32_t*                 sel_ids_b [[buffer(1)]], // [T, top_k]
+    constant BatchedIdxScoreParams& p         [[buffer(2)]],
+    uint2                           tgid      [[threadgroup_position_in_grid]],
+    uint                            tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint hist[256];
+    threadgroup uint        prefix;
+    threadgroup uint        remain;
+    threadgroup atomic_uint out_cnt;
+
+    const uint t = tgid.y;
+    if (t >= p.T) return;
+    const int n_kv = p.pos0 + int(t) + 1;
+    if (n_kv <= p.top_k) return;
+
+    const int n_blocks = (n_kv / 4) + 1;
+    const int k_blocks = (p.top_k + 3) / 4;
+    device const float* scores = scores_b + uint64_t(t) * p.score_stride;
+    device int32_t* sel_ids    = sel_ids_b + uint64_t(t) * uint64_t(p.top_k);
+
+    if (tid == 0u) {
+        prefix = 0u;
+        remain = uint(min(k_blocks, n_blocks));
+        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        const uint pfx = prefix;
+
+        for (int b = int(tid); b < n_blocks; b += 256) {
+            uint key = float_to_ordered_u32(scores[b]);
+            if ((key & mask) == pfx) {
+                uint bucket = (key >> shift) & 0xFFu;
+                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            uint rem = remain;
+            for (int buck = 255; buck >= 0; --buck) {
+                uint c = atomic_load_explicit(&hist[buck], memory_order_relaxed);
+                if (c >= rem) {
+                    prefix = pfx | (uint(buck) << shift);
+                    remain = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint thresh = prefix;
+    for (int b = int(tid); b < n_blocks; b += 256) {
+        uint key = float_to_ordered_u32(scores[b]);
+        if (key > thresh) {
+            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (int(slot_blk) < k_blocks) {
+                const int base = b * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = int(slot_blk) * 4 + c;
+                    if (idx < p.top_k) {
+                        sel_ids[idx] = (base + c < n_kv) ? (base + c) : -1;
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int b = int(tid); b < n_blocks; b += 256) {
+        uint key = float_to_ordered_u32(scores[b]);
+        if (key == thresh) {
+            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
+            if (int(slot_blk) < k_blocks) {
+                const int base = b * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const int idx = int(slot_blk) * 4 + c;
+                    if (idx < p.top_k) {
+                        sel_ids[idx] = (base + c < n_kv) ? (base + c) : -1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct BatchedQsaAttnParams {
+    uint32_t T;
+    int32_t  pos0;
+    uint32_t n_heads;    // 16
+    uint32_t n_kv_heads; // 2
+    uint32_t head_dim;   // 256
+    uint32_t top_k;      // 2048
+    uint32_t kv_fmt;     // 0=FP16, 2=NVFP4-FWHT
+    float    scale;      // 1/16
+};
+
+// Dispatch: grid = (n_heads, T, 1) = (16, 32, 1) = 512 TGs -> 100% 32-core M5 Max saturation!
+kernel void qsa_prefill_attn_gqa(
+    device const float*            q_cur_b   [[buffer(0)]], // [T, 16 * 256]
+    device const float*            q_full_b  [[buffer(1)]], // [T, 16 * 512]
+    device const uchar*            k_pool    [[buffer(2)]],
+    device const uchar*            v_pool    [[buffer(3)]],
+    device const int32_t*          sel_ids_b [[buffer(4)]], // [T, top_k]
+    device float*                  attn_out  [[buffer(5)]], // [T, 16 * 256]
+    constant BatchedQsaAttnParams& p         [[buffer(6)]],
+    uint2                          tgid      [[threadgroup_position_in_grid]],
+    uint                           tid       [[thread_index_in_threadgroup]],
+    uint                           lane      [[thread_index_in_simdgroup]],
+    uint                           sg        [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float q_tg[256];
+    threadgroup float out_tg[256];
+    threadgroup float partials[8];
+
+    const uint head = tgid.x;
+    const uint t    = tgid.y;
+    if (head >= p.n_heads || t >= p.T) return;
+
+    const uint gqa_ratio = p.n_heads / p.n_kv_heads;
+    const uint kvh = head / gqa_ratio;
+
+    const uint64_t q_off  = uint64_t(t) * (p.n_heads * 256u) + head * 256u;
+    const uint64_t qf_off = uint64_t(t) * (p.n_heads * 512u) + head * 512u;
+
+    q_tg[tid] = q_cur_b[q_off + tid];
+    if (p.kv_fmt == 2u) {
+        tg_fwht256(q_tg, tid);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float qv = q_tg[tid];
+    float acc = 0.0f;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    bool first_valid = true;
+
+    const int n_kv = p.pos0 + int(t) + 1;
+    const bool use_ids = (n_kv > int(p.top_k));
+    const uint n_sel = use_ids ? p.top_k : uint(n_kv);
+    device const int32_t* sel_ids = sel_ids_b + uint64_t(t) * uint64_t(p.top_k);
+
+    const uint blk_i = tid >> 6;
+    const uint sub_i = (tid >> 4) & 3u;
+    const uint in_sub = tid & 15u;
+    const uint byte_j = in_sub & 7u;
+    const bool hi_nib = (in_sub >= 8u);
+
+    for (uint i = 0u; i < n_sel; ++i) {
+        const int32_t raw_cell = use_ids ? sel_ids[i] : int32_t(i);
+        if (raw_cell < 0) continue;
+        const uint cell = uint(raw_cell);
+        const uint64_t row = uint64_t(cell) * p.n_kv_heads + kvh;
+
+        float kv = 0.0f;
+        float vv = 0.0f;
+        if (p.kv_fmt == 0u) {
+            device const half* kp = (device const half*)k_pool + row * 256u;
+            device const half* vp = (device const half*)v_pool + row * 256u;
+            kv = float(kp[tid]);
+            vv = float(vp[tid]);
+        } else {
+            device const BlockNvfp4* kb = (device const BlockNvfp4*)(k_pool + row * 144u + blk_i * 36u);
+            device const BlockNvfp4* vb = (device const BlockNvfp4*)(v_pool + row * 144u + blk_i * 36u);
+            const uchar kbyte = kb->qs[sub_i * 8u + byte_j];
+            const uchar vbyte = vb->qs[sub_i * 8u + byte_j];
+            const uchar knib = hi_nib ? (kbyte >> 4) : (kbyte & 0x0Fu);
+            const uchar vnib = hi_nib ? (vbyte >> 4) : (vbyte & 0x0Fu);
+            kv = ue4m3_half_to_f32(kb->d[sub_i]) * float(kValuesFp4[knib]);
+            vv = ue4m3_half_to_f32(vb->d[sub_i]) * float(kValuesFp4[vnib]);
+        }
+
+        float dp = simd_sum(qv * kv);
+        if (lane == 0u) partials[sg] = dp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float score = (partials[0] + partials[1] + partials[2] + partials[3]
+                           + partials[4] + partials[5] + partials[6] + partials[7]) * p.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float m_new = first_valid ? score : max(m_run, score);
+        const float alpha = first_valid ? 0.0f : exp(m_run - m_new);
+        const float beta  = exp(score - m_new);
+        acc   = fma(acc, alpha, vv * beta);
+        l_run = fma(l_run, alpha, beta);
+        m_run = m_new;
+        first_valid = false;
+    }
+
+    out_tg[tid] = (l_run > 0.0f) ? (acc / l_run) : 0.0f;
+    if (p.kv_fmt == 2u) {
+        tg_fwht256(out_tg, tid);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float raw_g = q_full_b[qf_off + 256u + tid];
+    attn_out[q_off + tid] = out_tg[tid] * sigmoid_f32(raw_g);
 }
