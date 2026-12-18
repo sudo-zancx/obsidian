@@ -4,7 +4,7 @@
   "kv": "nvfp4",
   "max_context": 131072,
   "slots": 3,
-  "dflash2": false,
+  "dflash2": true,
   "dflash2_block": 8,
   "server": {
     "host": "0.0.0.0",

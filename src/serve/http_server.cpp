@@ -293,7 +293,7 @@ std::string format_tools_system_block(const JsonValue& tools_val, const JsonValu
 
     std::ostringstream oss;
     oss << "\n\n# Tools\n\n"
-        << "You may call one or more functions to assist with the user query.\n\n"
+        << "You may call one or more functions (including multiple parallel <tool_call> blocks in a single response) to assist with the user query.\n\n"
         << "You are provided with function signatures within <tools></tools> XML tags:\n"
         << "<tools>\n";
     for (const auto& t : tools_val.as_array()) {
@@ -463,6 +463,7 @@ void extract_tool_calls(const std::string& raw_text, std::string& clean_text, st
 // ============================================================================
 struct PromptPiece {
     bool is_image = false;
+    bool is_video = false;
     std::string text;
     EncodedImage encoded;
     uint64_t media_hash = 0;
@@ -575,14 +576,18 @@ bool append_content_pieces(
             pp.encoded = std::move(enc);
             pp.media_hash = uhash;
             out_pieces.push_back(std::move(pp));
-        } else if (type == "video_url") {
+        } else if (type == "video_url" || type == "input_video" || type == "video") {
             std::string url;
             int max_frames = 4;
             float fps = 2.0f;
-            if (auto* vu = blk.get("video_url")) {
+            const JsonValue* vu = blk.get("video_url");
+            if (!vu) vu = blk.get("input_video");
+            if (!vu) vu = blk.get("video");
+            if (vu) {
                 if (vu->is_string()) url = vu->as_str();
                 else if (vu->is_object()) {
                     if (auto* u = vu->get("url")) url = u->as_str();
+                    else if (auto* d = vu->get("data")) url = d->as_str();
                     if (auto* mf = vu->get("max_frames")) max_frames = static_cast<int>(mf->as_i64(4));
                     if (auto* fp = vu->get("fps")) fps = static_cast<float>(fp->as_f64(2.0));
                 }
@@ -591,23 +596,35 @@ bool append_content_pieces(
             if (auto* fp = blk.get("fps")) fps = static_cast<float>(fp->as_f64(fps));
             if (url.empty() || !engine.vision_active()) { push_text("[video]"); continue; }
 
+            const uint64_t vhash = fnv1a_64(reinterpret_cast<const uint8_t*>(url.data()), url.size())
+                                 ^ (static_cast<uint64_t>(max_frames) << 40)
+                                 ^ (static_cast<uint64_t>(static_cast<int>(fps * 10.0f)) << 24)
+                                 ^ 0x564944454FULL;
+            EncodedImage enc;
+            if (engine.lookup_media_cache(vhash, enc)) {
+                PromptPiece pp;
+                pp.is_image = true;
+                pp.is_video = true;
+                pp.encoded = std::move(enc);
+                pp.media_hash = vhash;
+                out_pieces.push_back(std::move(pp));
+                continue;
+            }
             std::vector<uint8_t> raw;
             if (!decode_data_uri(url, raw, err)) return false;
             std::vector<RgbImage> frames;
             if (!decode_video_frames_memory(raw.data(), raw.size(), max_frames, fps, frames, err)) return false;
-            const int per_frame_max_pixels = (frames.size() >= 4) ? 262144 : 409600;
-            for (const auto& fr : frames) {
-                const uint64_t fhash = fnv1a_64(fr.rgb.data(), fr.rgb.size()) ^ (static_cast<uint64_t>(per_frame_max_pixels) << 32);
-                EncodedImage enc;
-                double mms = 0.0;
-                if (!engine.encode_image_rgb(fr, fhash, enc, mms, err, per_frame_max_pixels, cancel_flag)) return false;
-                total_media_ms += mms;
-                PromptPiece pp;
-                pp.is_image = true;
-                pp.encoded = std::move(enc);
-                pp.media_hash = fhash;
-                out_pieces.push_back(std::move(pp));
-            }
+            // Native temporal pair resolution: 2 pairs = 4 frames in 2 ViT passes (half tokens, 2x faster!)
+            const int per_pair_max_pixels = (frames.size() >= 6) ? 262144 : 393216;
+            double mms = 0.0;
+            if (!engine.encode_video_frames(frames, vhash, enc, mms, err, per_pair_max_pixels, cancel_flag)) return false;
+            total_media_ms += mms;
+            PromptPiece pp;
+            pp.is_image = true;
+            pp.is_video = true;
+            pp.encoded = std::move(enc);
+            pp.media_hash = vhash;
+            out_pieces.push_back(std::move(pp));
         } else if (auto* t = blk.get("text")) {
             push_text(t->as_str());
         }
@@ -809,7 +826,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.12.0\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.13.0\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
@@ -844,7 +861,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.12.0\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.13.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -1094,9 +1111,11 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const auto vis_start_ids = tok.encode("<|vision_start|>", true);
         const auto vis_end_ids   = tok.encode("<|vision_end|>", true);
         const auto img_pad_ids   = tok.encode("<|image_pad|>", true);
+        const auto vid_pad_ids   = tok.encode("<|video_pad|>", true);
         const int32_t vis_start_id = vis_start_ids.empty() ? 248053 : vis_start_ids[0];
         const int32_t vis_end_id   = vis_end_ids.empty()   ? 248054 : vis_end_ids[0];
         const int32_t img_pad_id   = img_pad_ids.empty()   ? 248056 : img_pad_ids[0];
+        const int32_t vid_pad_id   = vid_pad_ids.empty()   ? 248057 : vid_pad_ids[0];
 
         std::vector<int32_t> ids;
         std::vector<VisualEmbedSpan> visual_spans;
@@ -1122,10 +1141,11 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     span.n_tokens   = p.encoded.n_tokens;
                     span.merge_w    = p.encoded.merge_w;
                     span.merge_h    = p.encoded.merge_h;
+                    span.n_temporal = std::max(1, p.encoded.n_temporal);
                     span.embeddings = p.encoded.embeddings.data();
                     span.media_hash = p.media_hash;
                     visual_spans.push_back(span);
-                    ids.insert(ids.end(), static_cast<size_t>(p.encoded.n_tokens), img_pad_id);
+                    ids.insert(ids.end(), static_cast<size_t>(p.encoded.n_tokens), p.is_video ? vid_pad_id : img_pad_id);
                     ids.push_back(vis_end_id);
                 }
             }
@@ -1147,7 +1167,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const auto ends_with = [](const std::string& s, const std::string& suf) -> bool {
             return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
         };
-        const bool is_aside = (sp.max_tokens <= 8 && visual_spans.empty()) || ends_with(hdr.session_id, "-aside");
+        const bool is_aside = ends_with(hdr.session_id, "-aside") || (sp.max_tokens <= 8 && visual_spans.empty() && ids.size() < 1024);
         if (client_disconnected.load(std::memory_order_relaxed)) return;
 
         GenerateResult res;
@@ -1348,8 +1368,9 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     return true;
                 } else {
                     tool_buf += piece;
-                    const size_t close = tool_buf.find(kCloseTag);
-                    if (close != std::string::npos) {
+                    while (in_tool_call) {
+                        const size_t close = tool_buf.find(kCloseTag);
+                        if (close == std::string::npos) break;
                         ParsedToolCall tc;
                         if (parse_single_tool_call_body(tool_buf.substr(0, close), tc)) {
                             if (!emit_tool_call_sse(tc)) return false;
@@ -1357,7 +1378,18 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                         std::string rest = tool_buf.substr(close + kCloseTag.size());
                         tool_buf.clear();
                         in_tool_call = false;
-                        if (!rest.empty()) pending_buf += rest;
+                        if (!rest.empty()) {
+                            pending_buf += rest;
+                            const size_t next_open = pending_buf.find(kOpenTag);
+                            if (next_open != std::string::npos) {
+                                if (next_open > 0) {
+                                    if (!emit_visible_text(sanitize_utf8(pending_buf.substr(0, next_open)))) return false;
+                                }
+                                tool_buf = pending_buf.substr(next_open + kOpenTag.size());
+                                pending_buf.clear();
+                                in_tool_call = true;
+                            }
+                        }
                     }
                     return true;
                 }

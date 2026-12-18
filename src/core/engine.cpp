@@ -375,6 +375,92 @@ bool ObsidianEngine::warmup_system_prompt(const std::string& sys_text, int& out_
     return ok;
 }
 
+bool ObsidianEngine::encode_video_frames(
+    const std::vector<RgbImage>& frames,
+    uint64_t media_hash,
+    EncodedImage& out,
+    double& out_media_ms,
+    std::string& err,
+    int max_pixels_per_pair,
+    const std::atomic<bool>* cancel_flag)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    out_media_ms = 0.0;
+    if (!vision_.loaded()) { err = "vision encoder not loaded"; return false; }
+    if (frames.empty()) { err = "empty video frame sequence"; return false; }
+
+    std::unique_lock<std::mutex> lk(mu_);
+    if (media_hash != 0) {
+        for (const auto& entry : media_cache_) {
+            if (entry.hash == media_hash) {
+                out = entry.enc;
+                out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+        }
+    }
+    while (gpu_busy_ || aside_waiting_.load(std::memory_order_acquire) > 0) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            err = "cancelled before video encode";
+            return false;
+        }
+        gpu_cv_.wait_for(lk, std::chrono::milliseconds(10));
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        err = "cancelled before video encode";
+        return false;
+    }
+    gpu_busy_ = true;
+    lk.unlock();
+
+    const size_t n_pairs = (frames.size() + 1u) / 2u;
+    out = EncodedImage{};
+    out.n_temporal = static_cast<int>(n_pairs);
+    bool ok = true;
+    for (size_t pi = 0; pi < n_pairs; ++pi) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            err = "cancelled during video encode";
+            ok = false;
+            break;
+        }
+        const RgbImage& fa = frames[pi * 2u];
+        const RgbImage& fb = frames[std::min(frames.size() - 1u, pi * 2u + 1u)];
+        EncodedImage pair_enc;
+        if (vision_gpu_) {
+            ok = backend_->encode_vision_pair_gpu(vision_, fa, fb, pair_enc, err, max_pixels_per_pair);
+        } else {
+            ok = vision_.encode_rgb_pair(fa, fb, pair_enc, err, max_pixels_per_pair);
+        }
+        if (!ok) break;
+        if (pi == 0) {
+            out.grid_w = pair_enc.grid_w;
+            out.grid_h = pair_enc.grid_h;
+            out.merge_w = pair_enc.merge_w;
+            out.merge_h = pair_enc.merge_h;
+            out.embeddings.reserve(pair_enc.embeddings.size() * n_pairs);
+        }
+        out.n_tokens += pair_enc.n_tokens;
+        out.embeddings.insert(out.embeddings.end(), pair_enc.embeddings.begin(), pair_enc.embeddings.end());
+    }
+    out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    lk.lock();
+    if (ok && media_hash != 0) {
+        bool exists = false;
+        for (const auto& entry : media_cache_) {
+            if (entry.hash == media_hash) { exists = true; break; }
+        }
+        if (!exists) {
+            if (media_cache_.size() >= 64) media_cache_.pop_front();
+            media_cache_.push_back({media_hash, out});
+        }
+    }
+    gpu_busy_ = false;
+    lk.unlock();
+    gpu_cv_.notify_all();
+    return ok;
+}
+
 bool ObsidianEngine::encode_image_rgb(
     const RgbImage& img,
     uint64_t media_hash,
@@ -626,7 +712,7 @@ bool ObsidianEngine::generate_multimodal(
     };
 
     // Only main lane uses DFlash2; side lane (max_tokens <= 8) skips speculative overhead and never disturbs main DFlash2 state
-    const bool spec_on = !is_aside && use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 8;
+    const bool spec_on = !is_aside && use_dflash2_ && dflash2_.loaded() && sp.max_tokens >= 32;
     if (!is_aside && (match.needed_reset || match.used_checkpoint || match.slot_id != dflash2_slot_id_)) {
         if (dflash2_.loaded()) dflash2_.reset();
         if (dflash2_gpu_) backend_->reset_dflash2_gpu();
@@ -651,16 +737,20 @@ bool ObsidianEngine::generate_multimodal(
                 const auto& vs = visual_spans[si++];
                 const int nx = vs.merge_w;
                 const int ny = vs.merge_h;
-                const bool has_grid = (nx > 0 && ny > 0 && nx * ny == vs.n_tokens);
+                const int nt = std::max(1, vs.n_temporal);
+                const int per_t = nx * ny;
+                const bool has_grid = (nx > 0 && ny > 0 && nt * per_t == vs.n_tokens);
                 const int cnt = std::min(vs.n_tokens, static_cast<int>(prompt_tokens.size() - i));
                 for (int j = 0; j < cnt; ++j) {
                     const size_t c = i + static_cast<size_t>(j);
-                    mrope_thw[c * 3u + 0u] = static_cast<int32_t>(has_grid ? p : (p + j));
-                    mrope_thw[c * 3u + 1u] = static_cast<int32_t>(has_grid ? (p + j / nx) : (p + j));
-                    mrope_thw[c * 3u + 2u] = static_cast<int32_t>(has_grid ? (p + j % nx) : (p + j));
+                    const int ti  = has_grid ? (j / per_t) : 0;
+                    const int rem = has_grid ? (j % per_t) : j;
+                    mrope_thw[c * 3u + 0u] = static_cast<int32_t>(has_grid ? (p + ti) : (p + j));
+                    mrope_thw[c * 3u + 1u] = static_cast<int32_t>(has_grid ? (p + rem / nx) : (p + j));
+                    mrope_thw[c * 3u + 2u] = static_cast<int32_t>(has_grid ? (p + rem % nx) : (p + j));
                 }
                 i += static_cast<size_t>(cnt);
-                p += has_grid ? std::max(nx, ny) : cnt;
+                p += has_grid ? std::max({nt, nx, ny}) : cnt;
             } else {
                 mrope_thw[i * 3u + 0u] = static_cast<int32_t>(p);
                 mrope_thw[i * 3u + 1u] = static_cast<int32_t>(p);
@@ -728,7 +818,7 @@ bool ObsidianEngine::generate_multimodal(
     maybe_add_ckpt(sys_ckpt_pos, 0);
     maybe_add_ckpt(turn_ckpt_pos, 1);
     maybe_add_ckpt(vis_ckpt_pos, 2);
-    if (prefill_only || (tail_im_ckpt_pos >= cur_pos + 96)) {
+    if (prefill_only || sp.max_tokens <= 1 || (tail_im_ckpt_pos >= cur_pos + 64)) {
         maybe_add_ckpt(tail_im_ckpt_pos, 3);
     }
     if (cur_pos < prompt_tokens.size()) {
@@ -743,7 +833,7 @@ bool ObsidianEngine::generate_multimodal(
     size_t tap_global_start = prompt_tokens.size();
     if (spec_on) {
         dflash2_.note_context_tokens(prompt_tokens.data(), static_cast<int>(prompt_tokens.size()));
-        tap_rows = std::min(n_new, dflash2_.config().window);
+        tap_rows = std::min(n_new, std::min(dflash2_.config().window, 64));
         tap_global_start = prompt_tokens.size() - static_cast<size_t>(tap_rows);
         tap_buf.resize(static_cast<size_t>(tap_rows) * tap_stride);
     }
@@ -839,20 +929,6 @@ bool ObsidianEngine::generate_multimodal(
     sl.cached_tokens = prompt_tokens;
     sl.cached_media = media_tags;
 
-    if (spec_on && tap_collected > 0 && tap_rows > 0) {
-        const auto td0 = std::chrono::steady_clock::now();
-        if (dflash2_gpu_) {
-            std::string gerr;
-            if (!backend_->dflash2_commit_gpu(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows, gerr)) {
-                err = gerr;
-                return fail_and_recover();
-            }
-        } else {
-            dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
-        }
-        out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-    }
-
     if (prefill_only) {
         out.stop_reason = "max_tokens";
         {
@@ -947,6 +1023,21 @@ bool ObsidianEngine::generate_multimodal(
         out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
         record_success_metrics();
         return true;
+    }
+
+    // Commit DFlash2 prompt taps AFTER token #1 is streamed so TTFT has zero speculative overhead
+    if (spec_on && !finished && tap_collected > 0 && tap_rows > 0) {
+        const auto td0 = std::chrono::steady_clock::now();
+        if (dflash2_gpu_) {
+            std::string gerr;
+            if (!backend_->dflash2_commit_gpu(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows, gerr)) {
+                err = gerr;
+                return fail_and_recover();
+            }
+        } else {
+            dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
+        }
+        out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     }
 
     const bool suffix_enabled = !is_aside && !(std::getenv("OBSIDIAN_NO_SUFFIX") != nullptr &&
@@ -1082,6 +1173,20 @@ bool ObsidianEngine::generate_multimodal(
                 continue;
             }
 
+            // Zero-cost suffix speculation fast path (beats neural draft on exact repeats/JSON/code/URLs at ~200+ tok/s)
+            if (suffix_enabled && suffix_cooldown == 0 && sp.thinking_budget == 0) {
+                const int s_pos = static_cast<int>(sl.cached_tokens.size());
+                const int s_rem_ctx = plan_.max_ctx - s_pos;
+                const int s_rem_tok = sp.max_tokens - out.generated_tokens;
+                if (s_rem_ctx >= 4 && s_rem_tok >= 3 &&
+                    find_suffix_draft(sl.cached_tokens, anchor, std::min({6, s_rem_ctx - 1, s_rem_tok}), sfx_draft) >= 3) {
+                    if (!run_t1_or_suffix_step(suffix_cooldown, sfx_draft, sfx_cand)) {
+                        return fail_and_recover();
+                    }
+                    continue;
+                }
+            }
+
             const int pos0 = static_cast<int>(sl.cached_tokens.size());
             if (pos0 >= plan_.max_ctx) {
                 out.stop_reason = "max_tokens";
@@ -1158,7 +1263,7 @@ bool ObsidianEngine::generate_multimodal(
             }
 
             // Auto-bypass DFlash2 if rolling acceptance drops below breakeven (e.g. LoRA weights)
-            if (df_rounds >= 4 && df_ewma < 2.2) {
+            if (df_rounds >= 3 && df_ewma < 3.2) {
                 dflash2_active = false;
                 dflash2_slot_id_ = -1;
             } else if (!finished && accepted > 0) {

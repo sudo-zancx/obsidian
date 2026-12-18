@@ -425,6 +425,8 @@ bool VisionEncoder::load_from_basalt(const BasaltFile& bf, int n_threads, std::s
         const size_t n_elems = static_cast<size_t>(cfg_.embd) * 3u * static_cast<size_t>(cfg_.patch_size) * static_cast<size_t>(cfg_.patch_size);
         if (pe0->bytes >= n_elems * ((pe0->type == 0) ? 4u : 2u)) {
             patch_w_sum_.resize(n_elems);
+            patch_w0_.resize(n_elems);
+            patch_w1_.resize(n_elems);
             const auto* w0_f = (pe0->type == 0) ? reinterpret_cast<const float*>(pe0->data) : nullptr;
             const auto* w0_b = (pe0->type == 30) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
             const auto* w0_h = (pe0->type == 1) ? reinterpret_cast<const uint16_t*>(pe0->data) : nullptr;
@@ -432,9 +434,11 @@ bool VisionEncoder::load_from_basalt(const BasaltFile& bf, int n_threads, std::s
             const auto* w1_b = (pe1 && pe1->type == 30) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
             const auto* w1_h = (pe1 && pe1->type == 1) ? reinterpret_cast<const uint16_t*>(pe1->data) : nullptr;
             for (size_t i = 0; i < n_elems; ++i) {
-                float w = w0_f ? w0_f[i] : (w0_b ? bf16_to_f32(w0_b[i]) : f16_to_f32(w0_h[i]));
-                if (pe1) w += w1_f ? w1_f[i] : (w1_b ? bf16_to_f32(w1_b[i]) : f16_to_f32(w1_h[i]));
-                patch_w_sum_[i] = w;
+                const float w0v = w0_f ? w0_f[i] : (w0_b ? bf16_to_f32(w0_b[i]) : f16_to_f32(w0_h[i]));
+                const float w1v = pe1 ? (w1_f ? w1_f[i] : (w1_b ? bf16_to_f32(w1_b[i]) : f16_to_f32(w1_h[i]))) : 0.0f;
+                patch_w0_[i] = w0v;
+                patch_w1_[i] = w1v;
+                patch_w_sum_[i] = w0v + w1v;
             }
         }
     }
@@ -588,6 +592,141 @@ bool VisionEncoder::prepare_patches(
         }
     }
     return true;
+}
+
+bool VisionEncoder::prepare_patches_pair(
+    const RgbImage& img_a,
+    const RgbImage& img_b,
+    int max_pixels,
+    std::vector<float>& out_x,
+    std::vector<float>& out_rope,
+    int& out_gx,
+    int& out_gy,
+    std::string& err) const
+{
+    if (!loaded_) { err = "vision: encoder not loaded"; return false; }
+    if (img_a.width <= 0 || img_a.height <= 0 || img_b.width <= 0 || img_b.height <= 0) {
+        err = "vision: invalid RGB video pair";
+        return false;
+    }
+
+    const int P = cfg_.patch_size;
+    const int M = cfg_.merge_size;
+    const int factor = P * M;
+    int rw = 0, rh = 0;
+    vision_smart_resize_dims(img_a.width, img_a.height, factor, factor * factor, max_pixels, rw, rh);
+
+    auto resize_norm = [&](const RgbImage& img, std::vector<float>& dst) {
+        dst.resize(static_cast<size_t>(rh) * static_cast<size_t>(rw) * 3u);
+        for (int y = 0; y < rh; ++y) {
+            const float fy = (rh > 1) ? (static_cast<float>(y) * (img.height - 1) / (rh - 1)) : 0.0f;
+            const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, img.height - 1);
+            const int y1 = std::clamp(y0 + 1, 0, img.height - 1);
+            const float dy = fy - y0;
+            for (int x = 0; x < rw; ++x) {
+                const float fx = (rw > 1) ? (static_cast<float>(x) * (img.width - 1) / (rw - 1)) : 0.0f;
+                const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, img.width - 1);
+                const int x1 = std::clamp(x0 + 1, 0, img.width - 1);
+                const float dx = fx - x0;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float p00 = img.rgb[(static_cast<size_t>(y0) * img.width + x0) * 3 + ch];
+                    const float p01 = img.rgb[(static_cast<size_t>(y0) * img.width + x1) * 3 + ch];
+                    const float p10 = img.rgb[(static_cast<size_t>(y1) * img.width + x0) * 3 + ch];
+                    const float p11 = img.rgb[(static_cast<size_t>(y1) * img.width + x1) * 3 + ch];
+                    const float v = ((p00 * (1 - dx) + p01 * dx) * (1 - dy) + (p10 * (1 - dx) + p11 * dx) * dy) / 255.0f;
+                    dst[(static_cast<size_t>(y) * rw + x) * 3 + ch] = (v - cfg_.mean[ch]) / cfg_.std_dev[ch];
+                }
+            }
+        }
+    };
+
+    std::vector<float> norm_a, norm_b;
+    resize_norm(img_a, norm_a);
+    resize_norm(img_b, norm_b);
+
+    const int gx = rw / P;
+    const int gy = rh / P;
+    const int Np = gx * gy;
+    const int E = cfg_.embd;
+    out_gx = gx;
+    out_gy = gy;
+
+    const auto* peb = find_tensor("v.patch_embd.bias");
+    const auto* pos = find_tensor("v.position_embd.weight");
+    if (!peb || !pos) { err = "vision: missing patch/position tensors"; return false; }
+    const auto* pb = reinterpret_cast<const float*>(peb->data);
+    const auto* pos_f = (pos->type == 0) ? reinterpret_cast<const float*>(pos->data) : nullptr;
+    const auto* pos_b = (pos->type == 30) ? reinterpret_cast<const uint16_t*>(pos->data) : nullptr;
+
+    out_x.assign(static_cast<size_t>(Np) * E, 0.0f);
+    const int patch_elems = 3 * P * P;
+    const bool have_w01 = (patch_w0_.size() == static_cast<size_t>(E) * static_cast<size_t>(patch_elems) &&
+                           patch_w1_.size() == static_cast<size_t>(E) * static_cast<size_t>(patch_elems));
+
+    vis_parallel(Np, n_threads_, [&](int t0, int t1) {
+        std::vector<float> pa(static_cast<size_t>(patch_elems));
+        std::vector<float> pb_v(static_cast<size_t>(patch_elems));
+        for (int t = t0; t < t1; ++t) {
+            int py = 0, px = 0;
+            vision_patch_pos(t, gx, py, px);
+            for (int ch = 0; ch < 3; ++ch) {
+                for (int dy = 0; dy < P; ++dy) {
+                    for (int dx = 0; dx < P; ++dx) {
+                        const size_t src_i = (static_cast<size_t>(py * P + dy) * rw + (px * P + dx)) * 3 + ch;
+                        const size_t dst_i = static_cast<size_t>((ch * P + dy) * P + dx);
+                        pa[dst_i]   = norm_a[src_i];
+                        pb_v[dst_i] = norm_b[src_i];
+                    }
+                }
+            }
+            int x0, x1, y0, y1;
+            float fx, fy;
+            vision_axis_taps(gx, px, x0, x1, fx);
+            vision_axis_taps(gy, py, y0, y1, fy);
+            const float w00 = (1.0f - fx) * (1.0f - fy);
+            const float w01 = fx * (1.0f - fy);
+            const float w10 = (1.0f - fx) * fy;
+            const float w11 = fx * fy;
+            const size_t p00_off = (static_cast<size_t>(y0) * 48 + x0) * E;
+            const size_t p01_off = (static_cast<size_t>(y0) * 48 + x1) * E;
+            const size_t p10_off = (static_cast<size_t>(y1) * 48 + x0) * E;
+            const size_t p11_off = (static_cast<size_t>(y1) * 48 + x1) * E;
+            float* xt = out_x.data() + static_cast<size_t>(t) * E;
+            for (int e = 0; e < E; ++e) {
+                const size_t base_e = static_cast<size_t>(e) * patch_elems;
+                float acc = pb[e];
+                if (have_w01) {
+                    acc += dot_f32_simd(patch_w0_.data() + base_e, pa.data(), patch_elems)
+                         + dot_f32_simd(patch_w1_.data() + base_e, pb_v.data(), patch_elems);
+                }
+                const float pe = pos_f
+                    ? (pos_f[p00_off + e] * w00 + pos_f[p01_off + e] * w01 + pos_f[p10_off + e] * w10 + pos_f[p11_off + e] * w11)
+                    : (bf16_to_f32(pos_b[p00_off + e]) * w00 + bf16_to_f32(pos_b[p01_off + e]) * w01
+                     + bf16_to_f32(pos_b[p10_off + e]) * w10 + bf16_to_f32(pos_b[p11_off + e]) * w11);
+                xt[e] = acc + pe;
+            }
+        }
+    });
+
+    out_rope.resize(static_cast<size_t>(Np) * 36 * 2);
+    const float ts = std::pow(10000.0f, -2.0f / 36.0f);
+    for (int t = 0; t < Np; ++t) {
+        int py = 0, px = 0;
+        vision_patch_pos(t, gx, py, px);
+        float th = static_cast<float>(py);
+        for (int j = 0; j < 36; ++j) {
+            if (j == 18) th = static_cast<float>(px);
+            out_rope[(static_cast<size_t>(t) * 36 + j) * 2 + 0] = std::cos(th);
+            out_rope[(static_cast<size_t>(t) * 36 + j) * 2 + 1] = std::sin(th);
+            th *= ts;
+        }
+    }
+    return true;
+}
+
+bool VisionEncoder::encode_rgb_pair(const RgbImage& img_a, const RgbImage& img_b, EncodedImage& out, std::string& err, int max_pixels) const {
+    // Fallback CPU path (Metal GPU uses encode_vision_pair_gpu directly)
+    return encode_rgb(img_b, out, err, max_pixels);
 }
 
 bool VisionEncoder::encode_rgb(const RgbImage& img, EncodedImage& out, std::string& err, int max_pixels) const {

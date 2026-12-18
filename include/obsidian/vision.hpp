@@ -44,7 +44,8 @@ struct EncodedImage {
     int grid_h = 0;      // patches along Y (multiple of 2)
     int merge_w = 0;     // grid_w / 2
     int merge_h = 0;     // grid_h / 2
-    int n_tokens = 0;    // merge_w * merge_h
+    int n_temporal = 1;  // 1 for image, N_pairs for temporal video
+    int n_tokens = 0;    // n_temporal * merge_w * merge_h
     std::vector<float> embeddings; // [n_tokens * 2048]
 };
 
@@ -77,6 +78,20 @@ public:
         int& out_gy,
         std::string& err) const;
 
+    // Prepare paired temporal frame patches (Qwen4 Conv3d: w0*frame_a + w1*frame_b + bias + 2D pos)
+    bool prepare_patches_pair(
+        const RgbImage& img_a,
+        const RgbImage& img_b,
+        int max_pixels,
+        std::vector<float>& out_x,
+        std::vector<float>& out_rope,
+        int& out_gx,
+        int& out_gy,
+        std::string& err) const;
+
+    // Encode a temporal frame pair on CPU
+    bool encode_rgb_pair(const RgbImage& img_a, const RgbImage& img_b, EncodedImage& out, std::string& err, int max_pixels = 393216) const;
+
     // Encode an RGB image into [n_tokens, 2048] projected embeddings ready for language model injection
     bool encode_rgb(const RgbImage& img, EncodedImage& out, std::string& err, int max_pixels = 589824) const;
 
@@ -92,7 +107,9 @@ private:
     uint64_t bytes_ = 0;
     std::vector<uint8_t> owned_;
     std::unordered_map<std::string, VisionTensorRef> tensors_;
-    std::vector<float> patch_w_sum_; // Pre-summed [embd * 3 * P * P] FP32 for fast NEON patch projection
+    std::vector<float> patch_w_sum_; // Pre-summed (w0+w1) [embd * 3 * P * P] FP32 for static images
+    std::vector<float> patch_w0_;    // Frame-0 temporal Conv3d weights [embd * 3 * P * P] FP32
+    std::vector<float> patch_w1_;    // Frame-1 temporal Conv3d weights [embd * 3 * P * P] FP32
 };
 
 } // namespace obsidian

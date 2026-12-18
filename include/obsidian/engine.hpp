@@ -94,6 +94,16 @@ public:
     // Pre-prefill a system prompt into Slot 0 ckpt[0] at startup so the first request is warm
     bool warmup_system_prompt(const std::string& sys_text, int& out_tokens, double& out_ms, std::string& err);
 
+    // Encode a video clip as native Qwen4 temporal frame pairs (Conv3d + 3D M-RoPE) with LRU cache
+    bool encode_video_frames(
+        const std::vector<RgbImage>& frames,
+        uint64_t media_hash,
+        EncodedImage& out,
+        double& out_media_ms,
+        std::string& err,
+        int max_pixels_per_pair = 393216,
+        const std::atomic<bool>* cancel_flag = nullptr);
+
     // Encode an RGB image (with LRU media cache + Metal GPU ViT acceleration)
     bool encode_image_rgb(
         const RgbImage& img,

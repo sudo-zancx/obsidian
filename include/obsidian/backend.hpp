@@ -22,6 +22,7 @@ struct VisualEmbedSpan {
     int n_tokens = 0;            // Number of consecutive <|image_pad|> tokens replaced
     int merge_w = 0;             // Merged spatial grid width (nx) for 3D M-RoPE
     int merge_h = 0;             // Merged spatial grid height (ny) for 3D M-RoPE
+    int n_temporal = 1;          // Temporal pairs (1=image, N_pairs=native video)
     const float* embeddings = nullptr; // [n_tokens * n_embd] contiguous float32
     uint64_t media_hash = 0;     // Content hash for exact KV prefix-cache validation
 };
@@ -154,6 +155,16 @@ public:
         EncodedImage& /*out*/,
         std::string& /*err*/,
         int /*max_pixels*/ = 589824) { return false; }
+
+    virtual bool encode_vision_pair_gpu(
+        const VisionEncoder& /*ve*/,
+        const RgbImage& /*img_a*/,
+        const RgbImage& /*img_b*/,
+        EncodedImage& /*out*/,
+        std::string& /*err*/,
+        int /*max_pixels*/ = 393216) {
+        return false;
+    }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);

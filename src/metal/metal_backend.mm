@@ -1187,6 +1187,10 @@ public:
             if (!make_pso("embed_override_f32_batched",   pso_embed_vis_))    return false;
             if (!make_pso("vit_layernorm_f32",            pso_vit_ln_))       return false;
             if (!make_pso("vit_gemm_bf16_bias_mma",       pso_vit_gemm_))     return false;
+            if (has_mpp_) {
+                if (!make_pso("vit_f32_to_bf16_pad",      pso_vit_f32_to_bf16_)) return false;
+                if (!make_pso("vit_gemm_bf16_direct_mpp", pso_vit_gemm_direct_)) return false;
+            }
             if (!make_pso("vit_attn_bidirectional",       pso_vit_attn_))     return false;
             if (!make_pso("vit_split_qkv_rope",           pso_vit_rope_))     return false;
             if (!make_pso("hc_rms_norm_batched",          pso_hc_norm_b_))    return false;
@@ -2991,13 +2995,39 @@ public:
         std::string& err,
         int max_pixels = 589824) override
     {
+        std::vector<float> x_host, rope_host;
+        int gx = 0, gy = 0;
+        if (!ve.prepare_patches(img, max_pixels, x_host, rope_host, gx, gy, err)) return false;
+        return run_vit_gpu_from_patches(ve, x_host, rope_host, gx, gy, out, err);
+    }
+
+    bool encode_vision_pair_gpu(
+        const VisionEncoder& ve,
+        const RgbImage& img_a,
+        const RgbImage& img_b,
+        EncodedImage& out,
+        std::string& err,
+        int max_pixels = 393216) override
+    {
+        std::vector<float> x_host, rope_host;
+        int gx = 0, gy = 0;
+        if (!ve.prepare_patches_pair(img_a, img_b, max_pixels, x_host, rope_host, gx, gy, err)) return false;
+        return run_vit_gpu_from_patches(ve, x_host, rope_host, gx, gy, out, err);
+    }
+
+    bool run_vit_gpu_from_patches(
+        const VisionEncoder& ve,
+        const std::vector<float>& x_host,
+        const std::vector<float>& rope_host,
+        int gx,
+        int gy,
+        EncodedImage& out,
+        std::string& err)
+    {
         @autoreleasepool {
             if (!buf_mmproj_) {
                 if (!init_vision_gpu(ve, err)) return false;
             }
-            std::vector<float> x_host, rope_host;
-            int gx = 0, gy = 0;
-            if (!ve.prepare_patches(img, max_pixels, x_host, rope_host, gx, gy, err)) return false;
 
             const auto& vc = ve.config();
             const int M = vc.merge_size;
@@ -3023,6 +3053,8 @@ public:
                 vit_rope_    = alloc_shared(dev_, np64 * 72 * 4, "vit_rope");
                 vit_mm_mid_  = alloc_shared(dev_, nm64 * merge_dim * 4, "vit_mm_mid");
                 vit_mm_out_  = alloc_shared(dev_, nm64 * vc.proj_dim * 4, "vit_mm_out");
+                const uint64_t np_pad64 = ((np64 + 63ull) / 64ull) * 64ull;
+                vit_bf16_    = alloc_shared(dev_, np_pad64 * std::max<uint64_t>(uint64_t(vc.ffn), uint64_t(merge_dim)) * 2ull, "vit_bf16");
                 if (!vit_x_ || !vit_ln_ || !vit_qkv_ || !vit_Q_ || !vit_K_ || !vit_V_ ||
                     !vit_attn_ || !vit_ffn_ || !vit_rope_ || !vit_mm_mid_ || !vit_mm_out_) {
                     vit_cap_patches_ = 0;
@@ -3049,6 +3081,26 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             };
             auto disp_gemm = [&](const VisionTensorRef* w, const VisionTensorRef* b, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t T, uint32_t K, uint32_t N, uint32_t gelu, uint32_t res) {
+                const uint32_t T_pad = ((T + 63u) / 64u) * 64u;
+                if (has_mpp_ && pso_vit_gemm_direct_ && vit_bf16_ && (N % 64u == 0u) && (K % 4u == 0u) &&
+                    (uint64_t(T_pad) * uint64_t(K) * 2ull <= vit_bf16_.length)) {
+                    struct VitBf16CastParams { uint32_t T, T_pad, K; } cp{T, T_pad, K};
+                    [enc setComputePipelineState:pso_vit_f32_to_bf16_];
+                    [enc setBuffer:X         offset:0 atIndex:0];
+                    [enc setBuffer:vit_bf16_ offset:0 atIndex:1];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                    const uint32_t total4 = T_pad * (K >> 2);
+                    [enc dispatchThreadgroups:MTLSizeMake((total4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    VitGemmParams p{w->section_off, b->section_off, T, K, N, gelu, res};
+                    [enc setComputePipelineState:pso_vit_gemm_direct_];
+                    [enc setBuffer:buf_mmproj_ offset:0 atIndex:0];
+                    [enc setBuffer:vit_bf16_   offset:0 atIndex:1];
+                    [enc setBuffer:Y           offset:0 atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 64u, T_pad / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    return;
+                }
                 VitGemmParams p{w->section_off, b->section_off, T, K, N, gelu, res};
                 [enc setComputePipelineState:pso_vit_gemm_];
                 [enc setBuffer:buf_mmproj_ offset:0 atIndex:0];
@@ -3225,6 +3277,9 @@ private:
     id<MTLComputePipelineState> pso_embed_vis_ = nil;
     id<MTLComputePipelineState> pso_vit_ln_ = nil;
     id<MTLComputePipelineState> pso_vit_gemm_ = nil;
+    id<MTLComputePipelineState> pso_vit_f32_to_bf16_ = nil;
+    id<MTLComputePipelineState> pso_vit_gemm_direct_ = nil;
+    id<MTLBuffer> vit_bf16_ = nil;
     id<MTLComputePipelineState> pso_vit_attn_ = nil;
     id<MTLComputePipelineState> pso_vit_rope_ = nil;
 
