@@ -242,6 +242,17 @@ struct QsaAttnParams {
     float    scale;
 };
 
+struct QsaSplitAttnParams {
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t n_sel;
+    uint32_t kv_fmt;
+    uint32_t use_ids;
+    uint32_t n_splits;
+    float    scale;
+};
+
 struct EmbedParams {
     uint32_t token_id;
     uint32_t n_embd;
@@ -579,6 +590,8 @@ struct MetalSession : public SessionHandle {
     id<MTLBuffer> qkv = nil, h_gdn = nil, z_gdn = nil, y_gdn = nil, gdn_gate = nil, gdn_beta = nil;
     id<MTLBuffer> q_full = nil, q_cur = nil, k_cur = nil, v_cur = nil, idx_raw = nil, idx_q = nil;
     id<MTLBuffer> idx_scores = nil, sel_ids = nil, attn_out = nil;
+    id<MTLBuffer> qsa_split_out = nil, qsa_split_ml = nil;
+    static constexpr uint32_t kQsaSplitK = 16u;
     id<MTLBuffer> router_logits = nil, top_ids = nil, top_w = nil;
     id<MTLBuffer> shexp_gate = nil, shexp_up = nil, shexp_out = nil, ff_act = nil;
     id<MTLBuffer> moe_n_active = nil, moe_active_exp = nil, moe_bucket_off = nil, moe_bucket_tok = nil, moe_bucket_slot = nil, exp_parts_b = nil;
@@ -664,6 +677,8 @@ struct MetalSession : public SessionHandle {
         idx_scores = alloc_shared(dev, static_cast<uint64_t>(max_ctx / 4 + 4) * 4, "idx_scores");
         sel_ids    = alloc_shared(dev, B * static_cast<uint64_t>(cfg.idx_top_k) * 4, "sel_ids");
         attn_out   = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim * 4, "attn_out");
+        qsa_split_out = alloc_shared(dev, static_cast<uint64_t>(cfg.n_heads) * kQsaSplitK * cfg.head_dim * 4, "qsa_split_out");
+        qsa_split_ml  = alloc_shared(dev, static_cast<uint64_t>(cfg.n_heads) * kQsaSplitK * 2 * 4, "qsa_split_ml");
 
         router_logits = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts) * 4, "router_logits");
         top_ids       = alloc_shared(dev, B * static_cast<uint64_t>(cfg.n_experts_used) * 4, "top_ids");
@@ -684,7 +699,7 @@ struct MetalSession : public SessionHandle {
         mrope_tab     = alloc_shared(dev, static_cast<uint64_t>(mrope_cap) * 3ull * 4ull, "mrope_tab");
         mrope_len     = 0;
         mrope_delta   = 0;
-        return ple_hist && snap_ple_hist && replay_ple_norm && mrope_tab &&
+        return ple_hist && snap_ple_hist && replay_ple_norm && mrope_tab && qsa_split_out && qsa_split_ml &&
                tok_ids_b && R && xn && hc_lo && hc_gate && mixed && block_out && inject &&
                ple_emb && ple_key && ple_val && ple_gated && ple_norm &&
                qkv && h_gdn && z_gdn && y_gdn && gdn_gate && gdn_beta &&
@@ -987,6 +1002,8 @@ public:
             if (!make_pso("qsa_indexer_score",        pso_idx_score_))    return false;
             if (!make_pso("qsa_indexer_select_topk",  pso_idx_select_))   return false;
             if (!make_pso("qsa_decode_attn_gqa",      pso_qsa_attn_))     return false;
+            if (!make_pso("qsa_decode_attn_gqa_splitk", pso_qsa_attn_splitk_)) return false;
+            if (!make_pso("qsa_decode_attn_gqa_merge",  pso_qsa_attn_merge_))  return false;
             if (!make_pso("qsa_indexer_score_batched",       pso_idx_score_b_))  return false;
             if (!make_pso("qsa_indexer_select_topk_batched", pso_idx_select_b_)) return false;
             if (!make_pso("qsa_prefill_attn_gqa",            pso_qsa_attn_b_))   return false;
@@ -1622,17 +1639,39 @@ public:
                             use_ids = 1u;
                         }
 
-                        QsaAttnParams ap{uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
-                                         n_sel, (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u, use_ids,
-                                         1.0f / std::sqrt(float(cfg.head_dim))};
-                        [enc setBuffer:s.q_cur    offset:0 atIndex:0];
-                        [enc setBuffer:s.q_full   offset:0 atIndex:1];
-                        [enc setBuffer:qs.k_pool  offset:0 atIndex:2];
-                        [enc setBuffer:qs.v_pool  offset:0 atIndex:3];
-                        [enc setBuffer:s.sel_ids  offset:0 atIndex:4];
-                        [enc setBuffer:s.attn_out offset:0 atIndex:5];
-                        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
-                        dispatch(pso_qsa_attn_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                        if (cfg.n_heads / cfg.n_kv_heads == 8 && n_sel >= 128u) {
+                            QsaSplitAttnParams sap{uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
+                                                   n_sel, (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u, use_ids,
+                                                   MetalSession::kQsaSplitK,
+                                                   1.0f / std::sqrt(float(cfg.head_dim))};
+                            [enc setBuffer:s.q_cur         offset:0 atIndex:0];
+                            [enc setBuffer:qs.k_pool       offset:0 atIndex:1];
+                            [enc setBuffer:qs.v_pool       offset:0 atIndex:2];
+                            [enc setBuffer:s.sel_ids       offset:0 atIndex:3];
+                            [enc setBuffer:s.qsa_split_out offset:0 atIndex:4];
+                            [enc setBuffer:s.qsa_split_ml  offset:0 atIndex:5];
+                            [enc setBytes:&sap length:sizeof(sap) atIndex:6];
+                            dispatch(pso_qsa_attn_splitk_, MTLSizeMake(cfg.n_kv_heads, MetalSession::kQsaSplitK, 1), MTLSizeMake(256, 1, 1));
+
+                            [enc setBuffer:s.qsa_split_out offset:0 atIndex:0];
+                            [enc setBuffer:s.qsa_split_ml  offset:0 atIndex:1];
+                            [enc setBuffer:s.q_full        offset:0 atIndex:2];
+                            [enc setBuffer:s.attn_out      offset:0 atIndex:3];
+                            [enc setBytes:&sap length:sizeof(sap) atIndex:4];
+                            dispatch(pso_qsa_attn_merge_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                        } else {
+                            QsaAttnParams ap{uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
+                                             n_sel, (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u, use_ids,
+                                             1.0f / std::sqrt(float(cfg.head_dim))};
+                            [enc setBuffer:s.q_cur    offset:0 atIndex:0];
+                            [enc setBuffer:s.q_full   offset:0 atIndex:1];
+                            [enc setBuffer:qs.k_pool  offset:0 atIndex:2];
+                            [enc setBuffer:qs.v_pool  offset:0 atIndex:3];
+                            [enc setBuffer:s.sel_ids  offset:0 atIndex:4];
+                            [enc setBuffer:s.attn_out offset:0 atIndex:5];
+                            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                            dispatch(pso_qsa_attn_, MTLSizeMake(cfg.n_heads, 1, 1), MTLSizeMake(256, 1, 1));
+                        }
                     } else {
                         // Fully batched QSA Norm+RoPE (with 3D M-RoPE), KV append & indexer append
                         const bool need_indexer = (pos0 + T > cfg.idx_top_k);
@@ -2844,6 +2883,8 @@ private:
     id<MTLComputePipelineState> pso_idx_score_ = nil;
     id<MTLComputePipelineState> pso_idx_select_ = nil;
     id<MTLComputePipelineState> pso_qsa_attn_ = nil;
+    id<MTLComputePipelineState> pso_qsa_attn_splitk_ = nil;
+    id<MTLComputePipelineState> pso_qsa_attn_merge_ = nil;
     id<MTLComputePipelineState> pso_idx_score_b_ = nil;
     id<MTLComputePipelineState> pso_idx_select_b_ = nil;
     id<MTLComputePipelineState> pso_qsa_attn_b_ = nil;

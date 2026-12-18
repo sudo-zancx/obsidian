@@ -732,6 +732,191 @@ kernel void qsa_decode_attn_gqa(
 }
 
 // ============================================================================
+// GQA-Shared Split-K Flash-Decoding for QSA (Obsidian v0.7.2)
+// Shares each KV load/dequant across all 8 GQA query heads (8x less KV traffic!)
+// AND splits the 2048-key loop across 16 parallel chunks per KV head (32 TGs =
+// 100% 32-core M5 Max saturation + 1 double-buffered barrier/key -> 16x fewer barriers!)
+// ============================================================================
+struct QsaSplitAttnParams {
+    uint32_t n_heads;    // 16
+    uint32_t n_kv_heads; // 2
+    uint32_t head_dim;   // 256
+    uint32_t n_sel;      // <= 2048
+    uint32_t kv_fmt;     // 0=FP16, 2=NVFP4-FWHT
+    uint32_t use_ids;    // 0=contiguous, 1=sel_ids[i]
+    uint32_t n_splits;   // 16
+    float    scale;      // 1/16 = 0.0625
+};
+
+// Dispatch: grid = (n_kv_heads=2, n_splits=16, 1), threadgroup = (256, 1, 1)
+kernel void qsa_decode_attn_gqa_splitk(
+    device const float*          q_cur     [[buffer(0)]], // [16 * 256]
+    device const uchar*          k_pool    [[buffer(1)]],
+    device const uchar*          v_pool    [[buffer(2)]],
+    device const int32_t*        sel_ids   [[buffer(3)]],
+    device float*                split_out [[buffer(4)]], // [16 * n_splits * 256]
+    device float*                split_ml  [[buffer(5)]], // [16 * n_splits * 2]
+    constant QsaSplitAttnParams& p         [[buffer(6)]],
+    uint2                        tgid      [[threadgroup_position_in_grid]],
+    uint                         tid       [[thread_index_in_threadgroup]],
+    uint                         lane      [[thread_index_in_simdgroup]],
+    uint                         sg        [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float q_tg[256];
+    threadgroup float partials[2][64]; // double-buffered [8 GQA heads x 8 simdgroups] -> 1 barrier/key!
+
+    const uint kvh = tgid.x;
+    const uint sp  = tgid.y;
+    if (kvh >= p.n_kv_heads || sp >= p.n_splits) return;
+
+    const uint h_base = kvh * 8u;
+    float qv[8];
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        q_tg[tid] = q_cur[(h_base + g) * 256u + tid];
+        if (p.kv_fmt == 2u) {
+            tg_fwht256(q_tg, tid);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        qv[g] = q_tg[tid];
+    }
+
+    float acc[8];
+    float m_run[8];
+    float l_run[8];
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        acc[g] = 0.0f;
+        m_run[g] = -1e30f;
+        l_run[g] = 0.0f;
+    }
+
+    const uint i0 = (sp * p.n_sel) / p.n_splits;
+    const uint i1 = ((sp + 1u) * p.n_sel) / p.n_splits;
+
+    const uint blk_i  = tid >> 6;
+    const uint sub_i  = (tid >> 4) & 3u;
+    const uint in_sub = tid & 15u;
+    const uint byte_j = in_sub & 7u;
+    const bool hi_nib = (in_sub >= 8u);
+
+    uint valid_iter = 0u;
+    for (uint i = i0; i < i1; ++i) {
+        const int32_t raw_cell = (p.use_ids != 0u) ? sel_ids[i] : int32_t(i);
+        if (raw_cell < 0) continue;
+        const uint cell = uint(raw_cell);
+        const uint64_t row = uint64_t(cell) * p.n_kv_heads + kvh;
+
+        // Single KV load + dequant shared across all 8 GQA query heads
+        float kv = 0.0f;
+        float vv = 0.0f;
+        if (p.kv_fmt == 0u) {
+            device const half* kp = (device const half*)k_pool + row * 256u;
+            device const half* vp = (device const half*)v_pool + row * 256u;
+            kv = float(kp[tid]);
+            vv = float(vp[tid]);
+        } else {
+            device const BlockNvfp4* kb = (device const BlockNvfp4*)(k_pool + row * 144u + blk_i * 36u);
+            device const BlockNvfp4* vb = (device const BlockNvfp4*)(v_pool + row * 144u + blk_i * 36u);
+            const uchar kbyte = kb->qs[sub_i * 8u + byte_j];
+            const uchar vbyte = vb->qs[sub_i * 8u + byte_j];
+            const uchar knib = hi_nib ? (kbyte >> 4) : (kbyte & 0x0Fu);
+            const uchar vnib = hi_nib ? (vbyte >> 4) : (vbyte & 0x0Fu);
+            kv = ue4m3_half_to_f32(kb->d[sub_i]) * float(kValuesFp4[knib]);
+            vv = ue4m3_half_to_f32(vb->d[sub_i]) * float(kValuesFp4[vnib]);
+        }
+
+        const uint bidx = valid_iter & 1u;
+        ++valid_iter;
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const float dp = simd_sum(qv[g] * kv);
+            if (lane == 0u) partials[bidx][g * 8u + sg] = dp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const uint base = g * 8u;
+            const float score = (partials[bidx][base + 0u] + partials[bidx][base + 1u]
+                               + partials[bidx][base + 2u] + partials[bidx][base + 3u]
+                               + partials[bidx][base + 4u] + partials[bidx][base + 5u]
+                               + partials[bidx][base + 6u] + partials[bidx][base + 7u]) * p.scale;
+            const bool first = (l_run[g] == 0.0f);
+            const float m_new = first ? score : max(m_run[g], score);
+            const float alpha = first ? 0.0f : exp(m_run[g] - m_new);
+            const float beta  = exp(score - m_new);
+            acc[g]   = fma(acc[g], alpha, vv * beta);
+            l_run[g] = fma(l_run[g], alpha, beta);
+            m_run[g] = m_new;
+        }
+    }
+
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        const uint head = h_base + g;
+        split_out[(head * p.n_splits + sp) * 256u + tid] = acc[g];
+        if (tid == 0u) {
+            split_ml[(head * p.n_splits + sp) * 2u + 0u] = m_run[g];
+            split_ml[(head * p.n_splits + sp) * 2u + 1u] = l_run[g];
+        }
+    }
+}
+
+// Merge split-K partials + Inverse FWHT-256 + Sigmoid Q-Gate
+// Dispatch: grid = (n_heads=16, 1, 1), threadgroup = (256, 1, 1)
+kernel void qsa_decode_attn_gqa_merge(
+    device const float*          split_out [[buffer(0)]], // [16 * n_splits * 256]
+    device const float*          split_ml  [[buffer(1)]], // [16 * n_splits * 2]
+    device const float*          q_full    [[buffer(2)]], // [16 * 512]
+    device float*                attn_out  [[buffer(3)]], // [16 * 256]
+    constant QsaSplitAttnParams& p         [[buffer(4)]],
+    uint                         head      [[threadgroup_position_in_grid]],
+    uint                         tid       [[thread_index_in_threadgroup]])
+{
+    threadgroup float out_tg[256];
+    if (head >= p.n_heads) return;
+
+    float m_max = -1e30f;
+    bool any_valid = false;
+    for (uint sp = 0u; sp < p.n_splits; ++sp) {
+        const uint ml_off = (head * p.n_splits + sp) * 2u;
+        const float l_sp = split_ml[ml_off + 1u];
+        if (l_sp > 0.0f) {
+            const float m_sp = split_ml[ml_off + 0u];
+            m_max = any_valid ? max(m_max, m_sp) : m_sp;
+            any_valid = true;
+        }
+    }
+
+    float acc = 0.0f;
+    float l_tot = 0.0f;
+    if (any_valid) {
+        for (uint sp = 0u; sp < p.n_splits; ++sp) {
+            const uint ml_off = (head * p.n_splits + sp) * 2u;
+            const float l_sp = split_ml[ml_off + 1u];
+            if (l_sp > 0.0f) {
+                const float m_sp = split_ml[ml_off + 0u];
+                const float w = exp(m_sp - m_max);
+                acc   = fma(split_out[(head * p.n_splits + sp) * 256u + tid], w, acc);
+                l_tot = fma(l_sp, w, l_tot);
+            }
+        }
+    }
+
+    out_tg[tid] = (l_tot > 0.0f) ? (acc / l_tot) : 0.0f;
+    if (p.kv_fmt == 2u) {
+        tg_fwht256(out_tg, tid);
+    } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float raw_g = q_full[head * 512u + 256u + tid];
+    attn_out[head * 256u + tid] = out_tg[tid] * sigmoid_f32(raw_g);
+}
+
+// ============================================================================
 // 32-Core Parallel Batched QSA Prefill Kernels (T tokens in parallel!)
 // ============================================================================
 struct BatchedIdxScoreParams {
