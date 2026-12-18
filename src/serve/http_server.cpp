@@ -279,6 +279,255 @@ std::string trim_ws(const std::string& s) {
 }
 
 // ============================================================================
+// Local Audio Transcription Bridge (input_audio / audio_url / /v1/audio/transcriptions)
+// ============================================================================
+int local_audio_port() {
+    static int cached_port = -1;
+    if (cached_port < 0) {
+        const char* env = std::getenv("OBSIDIAN_AUDIO_PORT");
+        cached_port = (env && *env) ? std::atoi(env) : 8091;
+    }
+    return cached_port;
+}
+
+bool local_audio_available() {
+    const int port = local_audio_port();
+    if (port <= 0) return false;
+    static std::mutex mu;
+    static std::chrono::steady_clock::time_point last_check{};
+    static bool last_ok = false;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (last_check.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::seconds>(now - last_check).count() < 5) {
+        return last_ok;
+    }
+    last_check = now;
+    sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s == kInvalidSock) { last_ok = false; return false; }
+#ifndef _WIN32
+    struct timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 80000;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool ok = (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    close_sock(s);
+    last_ok = ok;
+    return ok;
+}
+
+std::vector<uint8_t> wrap_pcm16_as_wav(const std::vector<uint8_t>& pcm, uint32_t sample_rate = 16000) {
+    const uint32_t data_len = static_cast<uint32_t>(pcm.size());
+    const uint32_t riff_len = 36u + data_len;
+    const uint32_t byte_rate = sample_rate * 2u;
+    std::vector<uint8_t> out(44u + pcm.size());
+    auto w32 = [&](size_t off, uint32_t v) {
+        out[off] = static_cast<uint8_t>(v & 0xFFu);
+        out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        out[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        out[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    auto w16 = [&](size_t off, uint16_t v) {
+        out[off] = static_cast<uint8_t>(v & 0xFFu);
+        out[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    std::memcpy(out.data() + 0, "RIFF", 4);
+    w32(4, riff_len);
+    std::memcpy(out.data() + 8, "WAVE", 4);
+    std::memcpy(out.data() + 12, "fmt ", 4);
+    w32(16, 16u);
+    w16(20, 1u);
+    w16(22, 1u);
+    w32(24, sample_rate);
+    w32(28, byte_rate);
+    w16(32, 2u);
+    w16(34, 16u);
+    std::memcpy(out.data() + 36, "data", 4);
+    w32(40, data_len);
+    if (!pcm.empty()) std::memcpy(out.data() + 44, pcm.data(), pcm.size());
+    return out;
+}
+
+bool proxy_http_post_local(
+    int port,
+    const std::string& path,
+    const std::string& content_type,
+    const char* body_ptr,
+    size_t body_len,
+    int& out_status,
+    std::string& out_resp_body,
+    std::string& err)
+{
+    out_status = 502;
+    out_resp_body.clear();
+    sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s == kInvalidSock) { err = "audio bridge: socket failed"; return false; }
+#ifndef _WIN32
+    struct timeval tv{};
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_sock(s);
+        err = "local audio engine unavailable on 127.0.0.1:" + std::to_string(port);
+        return false;
+    }
+
+    std::ostringstream hdr;
+    hdr << "POST " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1:" << port << "\r\n"
+        << "Content-Type: " << content_type << "\r\n"
+        << "Content-Length: " << body_len << "\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string hs = hdr.str();
+
+    auto send_buf = [&](const char* p, size_t n) -> bool {
+        size_t sent = 0;
+        while (sent < n) {
+            const auto r = ::send(s, p + sent, n - sent, 0);
+            if (r <= 0) return false;
+            sent += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    if (!send_buf(hs.data(), hs.size()) || (body_len > 0 && !send_buf(body_ptr, body_len))) {
+        close_sock(s);
+        err = "audio bridge: send failed";
+        return false;
+    }
+
+    std::string raw_resp;
+    char buf[4096];
+    for (;;) {
+        const auto r = ::recv(s, buf, sizeof(buf), 0);
+        if (r <= 0) break;
+        raw_resp.append(buf, static_cast<size_t>(r));
+        if (raw_resp.size() > 4u * 1024u * 1024u) break;
+    }
+    close_sock(s);
+
+    const size_t sep = raw_resp.find("\r\n\r\n");
+    if (sep == std::string::npos) {
+        err = "audio bridge: malformed HTTP response";
+        return false;
+    }
+    const std::string status_line = raw_resp.substr(0, raw_resp.find("\r\n"));
+    const size_t sp1 = status_line.find(' ');
+    if (sp1 != std::string::npos) out_status = std::atoi(status_line.c_str() + sp1 + 1);
+    out_resp_body = raw_resp.substr(sep + 4);
+    return true;
+}
+
+bool transcribe_audio_local(
+    const std::vector<uint8_t>& audio_bytes,
+    const std::string& fmt_in,
+    std::string& out_text,
+    double& out_ms,
+    std::string& err)
+{
+    out_text.clear();
+    out_ms = 0.0;
+    if (audio_bytes.empty()) return true;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t h1 = fnv1a_64(audio_bytes.data(), audio_bytes.size());
+    const uint64_t key = h1 ^ (static_cast<uint64_t>(audio_bytes.size()) * 0x9E3779B97F4A7C15ULL);
+
+    struct AudioCacheEntry { uint64_t key; std::string text; };
+    static std::mutex cache_mu;
+    static std::deque<AudioCacheEntry> cache;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        for (const auto& e : cache) {
+            if (e.key == key) {
+                out_text = e.text;
+                out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return true;
+            }
+        }
+    }
+
+    const int port = local_audio_port();
+    if (port <= 0) {
+        err = "local audio engine disabled";
+        return false;
+    }
+
+    std::string fmt;
+    for (char c : fmt_in) {
+        if (std::isalnum(static_cast<unsigned char>(c))) fmt.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (fmt.empty()) fmt = "wav";
+
+    std::vector<uint8_t> wav_storage;
+    const std::vector<uint8_t>* send_bytes = &audio_bytes;
+    const bool is_riff = (audio_bytes.size() >= 4 && std::memcmp(audio_bytes.data(), "RIFF", 4) == 0);
+    if ((fmt == "pcm" || fmt == "pcm16" || fmt == "raw") && !is_riff) {
+        wav_storage = wrap_pcm16_as_wav(audio_bytes, 16000u);
+        send_bytes = &wav_storage;
+        fmt = "wav";
+    }
+
+    const std::string boundary = "----ObsidianAudioBridge987654321";
+    std::string mp;
+    mp.reserve(send_bytes->size() + 384);
+    mp += "--" + boundary + "\r\n";
+    mp += "Content-Disposition: form-data; name=\"file\"; filename=\"audio." + fmt + "\"\r\n";
+    mp += "Content-Type: application/octet-stream\r\n\r\n";
+    mp.append(reinterpret_cast<const char*>(send_bytes->data()), send_bytes->size());
+    mp += "\r\n--" + boundary + "\r\n";
+    mp += "Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n";
+    mp += "--" + boundary + "--\r\n";
+
+    int status = 0;
+    std::string resp_body;
+    if (!proxy_http_post_local(port, "/v1/audio/transcriptions", "multipart/form-data; boundary=" + boundary,
+                               mp.data(), mp.size(), status, resp_body, err)) {
+        return false;
+    }
+    if (status != 200) {
+        err = "local audio engine returned HTTP " + std::to_string(status);
+        return false;
+    }
+
+    JsonValue jv;
+    std::string jerr;
+    if (parse_json(resp_body, jv, jerr) && jv.is_object()) {
+        if (auto* t = jv.get("text")) out_text = trim_ws(t->as_str());
+    } else {
+        out_text = trim_ws(resp_body);
+    }
+
+    std::string up = out_text;
+    for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (up == "[BLANK_AUDIO]" || up == "(SILENCE)" || up == "[SILENCE]") {
+        out_text.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache.push_back({key, out_text});
+        while (cache.size() > 128) cache.pop_front();
+    }
+    out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+
+// ============================================================================
 // Tool Definitions Formatting & Tool Call Parsing (JSON + Qwen XML)
 // ============================================================================
 struct ParsedToolCall {
@@ -492,6 +741,8 @@ std::string flatten_content(const JsonValue& c) {
             out += "[image]";
         } else if (type == "video_url") {
             out += "[video]";
+        } else if (type == "input_audio" || type == "audio_url" || type == "audio") {
+            out += "[audio]";
         } else if (auto* t = blk.get("text")) {
             out += t->as_str();
         }
@@ -625,6 +876,65 @@ bool append_content_pieces(
             pp.encoded = std::move(enc);
             pp.media_hash = vhash;
             out_pieces.push_back(std::move(pp));
+        } else if (type == "input_audio" || type == "audio_url" || type == "audio") {
+            std::string raw_val;
+            std::string fmt = "wav";
+            if (type == "input_audio") {
+                if (auto* ia = blk.get("input_audio")) {
+                    if (ia->is_object()) {
+                        if (auto* d = ia->get("data")) raw_val = d->as_str();
+                        else if (auto* u = ia->get("url")) raw_val = u->as_str();
+                        if (auto* f = ia->get("format")) fmt = f->as_str();
+                    } else if (ia->is_string()) {
+                        raw_val = ia->as_str();
+                    }
+                }
+                if (raw_val.empty()) {
+                    if (auto* d = blk.get("data")) raw_val = d->as_str();
+                    if (auto* f = blk.get("format")) fmt = f->as_str();
+                }
+            } else {
+                const JsonValue* au = blk.get("audio_url");
+                if (!au) au = blk.get("audio");
+                if (au) {
+                    if (au->is_string()) raw_val = au->as_str();
+                    else if (au->is_object()) {
+                        if (auto* u = au->get("url")) raw_val = u->as_str();
+                        else if (auto* d = au->get("data")) raw_val = d->as_str();
+                        if (auto* f = au->get("format")) fmt = f->as_str();
+                    }
+                }
+            }
+            if (!raw_val.empty()) {
+                if (raw_val.rfind("data:", 0) == 0) {
+                    const size_t comma = raw_val.find(',');
+                    if (comma != std::string::npos) {
+                        std::string hl = raw_val.substr(0, comma);
+                        for (char& c : hl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (hl.find("mp3") != std::string::npos || hl.find("mpeg") != std::string::npos) fmt = "mp3";
+                        else if (hl.find("m4a") != std::string::npos || hl.find("mp4") != std::string::npos) fmt = "m4a";
+                        else if (hl.find("ogg") != std::string::npos) fmt = "ogg";
+                        else if (hl.find("webm") != std::string::npos) fmt = "webm";
+                        else if (hl.find("flac") != std::string::npos) fmt = "flac";
+                        else if (hl.find("pcm") != std::string::npos) fmt = "pcm16";
+                    }
+                }
+                std::vector<uint8_t> ab;
+                std::string derr;
+                if (!decode_data_uri(raw_val, ab, derr)) {
+                    err = "audio decode failed: " + derr;
+                    return false;
+                }
+                std::string transcript;
+                double ams = 0.0;
+                std::string aerr;
+                if (!transcribe_audio_local(ab, fmt, transcript, ams, aerr)) {
+                    err = aerr;
+                    return false;
+                }
+                total_media_ms += ams;
+                push_text(transcript.empty() ? "\n[Audio transcript]: [silence]\n" : ("\n[Audio transcript]: " + transcript + "\n"));
+            }
         } else if (auto* t = blk.get("text")) {
             push_text(t->as_str());
         }
@@ -831,6 +1141,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
             + ",\"vision_gpu\":" + (engine.vision_on_gpu() ? "true" : "false")
+            + ",\"audio\":" + (local_audio_available() ? "true" : "false")
             + ",\"tools\":true"
             + ",\"slots\":" + std::to_string(m.num_slots)
             + ",\"active_requests\":" + std::to_string(m.active_requests)
@@ -847,6 +1158,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
           << "},\"total_slots\":" << m.num_slots
           << ",\"modalities\":{\"vision\":" << (engine.vision_active() ? "true" : "false")
           << ",\"video\":" << (engine.vision_active() ? "true" : "false")
+          << ",\"audio\":" << (local_audio_available() ? "true" : "false")
           << "}}";
         send_json_resp(cli, 200, "OK", o.str());
         return;
@@ -888,12 +1200,31 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
     }
 
     if (path == "/v1/models") {
+        const bool aud_ok = local_audio_available();
         std::ostringstream o;
         o << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(cfg.served_model)
           << "\",\"object\":\"model\",\"owned_by\":\"obsidian\",\"context_length\":" << engine.plan().max_ctx
           << ",\"capabilities\":{\"tools\":true,\"vision\":" << (engine.vision_active() ? "true" : "false")
-          << ",\"video\":" << (engine.vision_active() ? "true" : "false") << "}}]}";
+          << ",\"video\":" << (engine.vision_active() ? "true" : "false")
+          << ",\"audio\":" << (aud_ok ? "true" : "false") << "}}]}";
         send_json_resp(cli, 200, "OK", o.str());
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/transcriptions") {
+        const int aport = local_audio_port();
+        if (aport <= 0) {
+            send_json_resp(cli, 503, "Service Unavailable", "{\"error\":{\"message\":\"local audio engine disabled\"}}");
+            return;
+        }
+        int status = 502;
+        std::string resp_body, aerr;
+        const std::string ctype = hdr.content_type.empty() ? "multipart/form-data" : hdr.content_type;
+        if (!proxy_http_post_local(aport, "/v1/audio/transcriptions", ctype, body.data(), body.size(), status, resp_body, aerr)) {
+            send_json_resp(cli, 502, "Bad Gateway", "{\"error\":{\"message\":\"" + json_escape(aerr) + "\"}}");
+            return;
+        }
+        send_json_resp(cli, status, status == 200 ? "OK" : "Error", resp_body);
         return;
     }
 
@@ -1600,6 +1931,8 @@ bool parse_http_header_block(const std::string& hdr_block, ParsedHttpHeader& out
             std::transform(vlow.begin(), vlow.end(), vlow.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (vlow.find("chunked") != std::string::npos) out.chunked = true;
+        } else if (key == "content-type") {
+            out.content_type = trim_ws(val);
         } else if (key == "x-session-id") {
             out.session_id = trim_ws(val);
         }

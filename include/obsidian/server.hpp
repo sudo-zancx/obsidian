@@ -22,6 +22,7 @@ struct ParsedHttpHeader {
     std::string method;
     std::string path;
     std::string session_id;
+    std::string content_type;
     size_t content_length = 0;
     bool has_content_length = false;
     bool chunked = false;
