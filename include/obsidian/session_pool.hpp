@@ -99,6 +99,7 @@ public:
     int num_slots() const { return static_cast<int>(slots_.size()); }
     SessionSlot& slot(int id) { return slots_[static_cast<size_t>(id)]; }
     const SessionSlot& slot(int id) const { return slots_[static_cast<size_t>(id)]; }
+    uint64_t bump_seq() { return ++seq_counter_; }
 
     SlotMatch acquire_for_prompt(
         const std::vector<int32_t>& prompt_tokens,
@@ -252,17 +253,23 @@ public:
         }
         bool need_reset = false;
         if (pick < 0) {
-            // Prefer evicting a slot of the same lane (main vs aside) so main turns never wipe warm aside caches
-            uint64_t min_seq = UINT64_MAX;
-            for (int pass = 0; pass < 2 && pick < 0; ++pass) {
+            // Protect slots holding a warm >=1K-token system checkpoint from being wiped by tiny probes/aside calls!
+            // Pass 0: same lane & no big sys ckpt | Pass 1: any lane & no big sys ckpt
+            // Pass 2: same lane (any)             | Pass 3: any unpinned slot (LRU)
+            const bool req_is_small = (prompt_tokens.size() < 1024);
+            for (int pass = 0; pass < 4 && pick < 0; ++pass) {
+                uint64_t min_seq = UINT64_MAX;
                 for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-                    if (slots_[static_cast<size_t>(i)].pinned) continue;
-                    if (pass == 0 && slots_.size() >= 2) {
-                        const bool slot_aside = is_aside_sid(slots_[static_cast<size_t>(i)].session_id);
+                    const auto& cand = slots_[static_cast<size_t>(i)];
+                    if (cand.pinned) continue;
+                    const bool has_big_sys = (cand.ckpt_tokens[0].size() >= 1024);
+                    if (pass < 2 && has_big_sys && (req_is_small || slots_.size() >= 2)) continue;
+                    if ((pass == 0 || pass == 2) && slots_.size() >= 2) {
+                        const bool slot_aside = is_aside_sid(cand.session_id);
                         if (slot_aside != is_aside) continue;
                     }
-                    if (slots_[static_cast<size_t>(i)].last_used_seq < min_seq) {
-                        min_seq = slots_[static_cast<size_t>(i)].last_used_seq;
+                    if (cand.last_used_seq < min_seq) {
+                        min_seq = cand.last_used_seq;
                         pick = i;
                     }
                 }

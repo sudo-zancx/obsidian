@@ -360,6 +360,7 @@ bool ObsidianEngine::warmup_system_prompt(const std::string& sys_text, int& out_
             sl.ckpt_media[k].clear();
         }
         sl.session_id.clear();
+        sl.last_used_seq = pool_.bump_seq();
         out_tokens = static_cast<int>(sys_ids.size());
     } else {
         sl.handle->reset();

@@ -756,7 +756,8 @@ bool append_content_pieces(
     std::vector<PromptPiece>& out_pieces,
     double& total_media_ms,
     std::string& err,
-    const std::atomic<bool>* cancel_flag = nullptr)
+    const std::atomic<bool>* cancel_flag = nullptr,
+    bool no_stt_bridge = false)
 {
     auto push_text = [&](const std::string& t) {
         if (t.empty()) return;
@@ -877,6 +878,10 @@ bool append_content_pieces(
             pp.media_hash = vhash;
             out_pieces.push_back(std::move(pp));
         } else if (type == "input_audio" || type == "audio_url" || type == "audio") {
+            if (no_stt_bridge) {
+                err = "active model has no native audio encoder (x_router_passthrough disables STT bridge)";
+                return false;
+            }
             std::string raw_val;
             std::string fmt = "wav";
             if (type == "input_audio") {
@@ -1141,7 +1146,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
             + ",\"vision_gpu\":" + (engine.vision_on_gpu() ? "true" : "false")
-            + ",\"audio\":" + (local_audio_available() ? "true" : "false")
+            + ",\"audio\":false,\"audio_stt_bridge\":" + (local_audio_available() ? "true" : "false")
             + ",\"tools\":true"
             + ",\"slots\":" + std::to_string(m.num_slots)
             + ",\"active_requests\":" + std::to_string(m.active_requests)
@@ -1158,7 +1163,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
           << "},\"total_slots\":" << m.num_slots
           << ",\"modalities\":{\"vision\":" << (engine.vision_active() ? "true" : "false")
           << ",\"video\":" << (engine.vision_active() ? "true" : "false")
-          << ",\"audio\":" << (local_audio_available() ? "true" : "false")
+          << ",\"audio\":false,\"audio_stt_bridge\":" << (local_audio_available() ? "true" : "false")
           << "}}";
         send_json_resp(cli, 200, "OK", o.str());
         return;
@@ -1206,7 +1211,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
           << "\",\"object\":\"model\",\"owned_by\":\"obsidian\",\"context_length\":" << engine.plan().max_ctx
           << ",\"capabilities\":{\"tools\":true,\"vision\":" << (engine.vision_active() ? "true" : "false")
           << ",\"video\":" << (engine.vision_active() ? "true" : "false")
-          << ",\"audio\":" << (aud_ok ? "true" : "false") << "}}]}";
+          << ",\"audio\":false,\"audio_stt_bridge\":" << (aud_ok ? "true" : "false") << "}}]}";
         send_json_resp(cli, 200, "OK", o.str());
         return;
     }
@@ -1352,7 +1357,8 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 Turn tr;
                 tr.role = role;
                 if (auto* c = m.get("content")) {
-                    if (!append_content_pieces(*c, engine, tr.pieces, total_media_ms, merr, &client_disconnected)) {
+                    const bool no_stt = (req.get("x_router_passthrough") && req.get("x_router_passthrough")->as_bool(false));
+                    if (!append_content_pieces(*c, engine, tr.pieces, total_media_ms, merr, &client_disconnected, no_stt)) {
                         if (client_disconnected.load(std::memory_order_relaxed)) return;
                         send_json_resp(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(merr) + "\"}}");
                         return;
