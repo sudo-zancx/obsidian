@@ -13,6 +13,7 @@ namespace obsidian {
 
 class Dflash2Drafter;
 class VisionEncoder;
+class AudioEncoder;
 struct RgbImage;
 struct EncodedImage;
 
@@ -165,6 +166,15 @@ public:
         int /*max_pixels*/ = 393216) {
         return false;
     }
+
+    // Optional GPU-accelerated Native Audio Encoder hooks (MetalBackend: Whisper-large-v3-turbo + Ultravox 0.6!)
+    virtual bool init_audio_gpu(const AudioEncoder& /*ae*/, std::string& /*err*/) { return false; }
+    virtual bool encode_audio_gpu(
+        const AudioEncoder& /*ae*/,
+        const float* /*mel_128x3000*/,
+        int /*n_real_frames*/,
+        EncodedImage& /*out*/,
+        std::string& /*err*/) { return false; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(int n_threads = 0);

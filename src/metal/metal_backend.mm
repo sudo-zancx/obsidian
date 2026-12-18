@@ -7,6 +7,7 @@
 #include "obsidian/dflash2.hpp"
 #include "obsidian/quant.hpp"
 #include "obsidian/vision.hpp"
+#include "obsidian/audio.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -391,6 +392,57 @@ struct VitAttnParams {
     uint32_t H;
     uint32_t D;
     float    scale;
+};
+
+struct AudioIm2ColParams {
+    uint32_t Cin;
+    uint32_t Tin;
+    uint32_t Tout;
+    uint32_t stride;
+    uint32_t is_row_major;
+};
+
+struct AudioLnParams {
+    uint64_t w_off;
+    uint64_t b_off;
+    uint32_t rows;
+    uint32_t cols;
+    float    eps;
+};
+
+struct AudioGemmParams {
+    uint64_t w_off;
+    uint64_t b_off;
+    uint32_t T;
+    uint32_t K;
+    uint32_t N;
+    uint32_t has_bias;
+    uint32_t apply_gelu;
+    uint32_t add_residual;
+};
+
+struct AudioAttnParams {
+    uint32_t N;
+    uint32_t E;
+    uint32_t H;
+    uint32_t D;
+    float    scale;
+};
+
+struct AudioStackParams {
+    uint64_t norm_w_off;
+    uint32_t n_enc;
+    uint32_t n_tok;
+    uint32_t d_model;
+    uint32_t stack_factor;
+    float    eps;
+};
+
+struct AudioSwigluParams {
+    uint64_t norm_w_off;
+    uint32_t n_tok;
+    uint32_t half_dim;
+    float    eps;
 };
 
 struct VitRopeParams {
@@ -1077,7 +1129,7 @@ public:
                 }
                 NSArray<NSString*>* shader_names = @[
                     @"nvfp4_moe", @"dense_i8_fp8", @"gdn", @"qsa",
-                    @"ple_router", @"prefill_gemm", @"dflash2", @"vision"
+                    @"ple_router", @"prefill_gemm", @"dflash2", @"vision", @"audio"
                 ];
                 const auto tc0 = Clock::now();
                 for (NSString* sn in shader_names) {
@@ -1193,6 +1245,18 @@ public:
             }
             if (!make_pso("vit_attn_bidirectional",       pso_vit_attn_))     return false;
             if (!make_pso("vit_split_qkv_rope",           pso_vit_rope_))     return false;
+            if (!make_pso("audio_im2col_f16",             pso_aud_im2col_))   return false;
+            if (!make_pso("audio_add_pos_embd",           pso_aud_pos_))      return false;
+            if (!make_pso("audio_layernorm_f16",          pso_aud_ln_f16_))   return false;
+            if (!make_pso("audio_layernorm_f32",          pso_aud_ln_f32_))   return false;
+            if (!make_pso("audio_f32_to_f16_pad",         pso_aud_to_f16_))   return false;
+            if (!make_pso("audio_gemm_f16_mma",           pso_aud_gemm_mma_)) return false;
+            if (has_mpp_) {
+                if (!make_pso("audio_gemm_f16_mpp",       pso_aud_gemm_mpp_)) return false;
+            }
+            if (!make_pso("audio_attn_bidirectional",     pso_aud_attn_))     return false;
+            if (!make_pso("audio_ultravox_stack_rmsnorm", pso_aud_stack_))    return false;
+            if (!make_pso("audio_ultravox_swiglu_rmsnorm",pso_aud_swiglu_))   return false;
             if (!make_pso("hc_rms_norm_batched",          pso_hc_norm_b_))    return false;
             if (!make_pso("hc_pre_gated_mix_batched",     pso_hc_mix_b_))     return false;
             if (!make_pso("hc_gr_write_batched",          pso_hc_write_b_))   return false;
@@ -2961,6 +3025,273 @@ public:
         }
     }
 
+
+    // ========================================================================
+    // GPU-Accelerated Native Audio Encoder (Whisper-Large-V3-Turbo + Ultravox 0.6!)
+    // ========================================================================
+    bool init_audio_gpu(const AudioEncoder& ae, std::string& err) override {
+        @autoreleasepool {
+            if (!ae.loaded() || !ae.data_base() || ae.data_bytes() == 0) {
+                err = "audio GPU: encoder not loaded";
+                return false;
+            }
+            buf_audio_mmproj_ = wrap_or_copy(dev_, ae.data_base(), ae.data_bytes(), ae.data_bytes(), "audio_mmproj");
+            if (!buf_audio_mmproj_) {
+                err = "audio GPU: failed to wrap mmproj weights";
+                return false;
+            }
+            const auto& c = ae.cfg();
+            const size_t T_mel = static_cast<size_t>(c.max_source_pos * 2); // 3000
+            const size_t T_enc = static_cast<size_t>(c.max_source_pos);     // 1500
+            const size_t T_mel_pad = ((T_mel + 63u) / 64u) * 64u;           // 3008
+            const size_t T_enc_pad = ((T_enc + 63u) / 64u) * 64u;           // 1536
+            const size_t N_max_tok = ((T_enc + static_cast<size_t>(c.stack_factor) - 1u) / static_cast<size_t>(c.stack_factor)); // 188
+            const size_t N_tok_pad = ((N_max_tok + 63u) / 64u) * 64u;       // 192
+            const size_t D = static_cast<size_t>(c.d_model);                // 1280
+            const size_t F = static_cast<size_t>(c.ffn_dim);                // 5120
+            const size_t S = D * static_cast<size_t>(c.stack_factor);       // 10240
+            const size_t P = static_cast<size_t>(c.proj_dim);               // 2048
+            const size_t PM = static_cast<size_t>(c.proj_mid);              // 4096
+
+            auto mk = [&](size_t bytes) -> id<MTLBuffer> {
+                return [dev_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            };
+            aud_mel_    = mk(static_cast<size_t>(c.n_mel) * T_mel * sizeof(float));
+            aud_col_    = mk(std::max(T_mel_pad * static_cast<size_t>(c.n_mel) * 3u, T_enc_pad * D * 3u) * sizeof(uint16_t));
+            aud_c1_     = mk(T_mel * D * sizeof(float));
+            aud_x_      = mk(T_enc * D * sizeof(float));
+            aud_ln_f16_ = mk(T_enc_pad * D * sizeof(uint16_t));
+            aud_q_      = mk(T_enc * D * sizeof(float));
+            aud_k_      = mk(T_enc * D * sizeof(float));
+            aud_v_      = mk(T_enc * D * sizeof(float));
+            aud_ao_     = mk(T_enc_pad * D * sizeof(uint16_t));
+            aud_ff_     = mk(T_enc * F * sizeof(float));
+            aud_ff_f16_ = mk(T_enc_pad * F * sizeof(uint16_t));
+            aud_post_   = mk(T_enc * D * sizeof(float));
+            aud_stk_f16_= mk(N_tok_pad * S * sizeof(uint16_t));
+            aud_m1_     = mk(N_max_tok * PM * sizeof(float));
+            aud_m1_f16_ = mk(N_tok_pad * P * sizeof(uint16_t));
+            aud_out_    = mk(N_max_tok * P * sizeof(float));
+
+            if (!aud_mel_ || !aud_col_ || !aud_c1_ || !aud_x_ || !aud_ff_ || !aud_out_) {
+                err = "audio GPU: failed to allocate scratch buffers";
+                return false;
+            }
+            std::printf("[obsidian-metal] Native Audio GPU active (%.1f MiB zero-copy Ultravox-0.6 + Whisper-v3-turbo, %s FP16)\n",
+                        static_cast<double>(ae.data_bytes()) / double(1ull << 20),
+                        (has_mpp_ ? "Metal 4 MPP" : "simdgroup_matrix"));
+            std::fflush(stdout);
+            return true;
+        }
+    }
+
+    bool encode_audio_gpu(
+        const AudioEncoder& ae,
+        const float* mel_128x3000,
+        int n_real_frames,
+        EncodedImage& out,
+        std::string& err) override
+    {
+        @autoreleasepool {
+            if (!buf_audio_mmproj_) {
+                if (!init_audio_gpu(ae, err)) return false;
+            }
+            const auto& c = ae.cfg();
+            const uint32_t T_mel_full = static_cast<uint32_t>(c.max_source_pos * 2); // 3000
+            const uint32_t T_enc_full = static_cast<uint32_t>(c.max_source_pos);     // 1500
+            const int n_enc_real_pre = (std::max(1, n_real_frames) + 1) / 2;
+            // Dynamic active window: align real frames + 64 tail context to 64 (min 128, max 1500) -> 10-40x faster on 0.5-5s clips!
+            const uint32_t T_enc = std::min<uint32_t>(T_enc_full, std::max<uint32_t>(128u, ((static_cast<uint32_t>(n_enc_real_pre) + 64u + 63u) / 64u) * 64u));
+            const uint32_t T_mel = std::min<uint32_t>(T_mel_full, T_enc * 2u);
+            const uint32_t T_enc_pad = ((T_enc + 63u) / 64u) * 64u;
+            const uint32_t D = static_cast<uint32_t>(c.d_model);                // 1280
+            const uint32_t F = static_cast<uint32_t>(c.ffn_dim);                // 5120
+            const uint32_t H = static_cast<uint32_t>(c.n_heads);                // 20
+            const uint32_t HD = D / H;                                          // 64
+            const uint32_t P = static_cast<uint32_t>(c.proj_dim);               // 2048
+            const uint32_t PM = static_cast<uint32_t>(c.proj_mid);              // 4096
+            const uint32_t S = D * static_cast<uint32_t>(c.stack_factor);       // 10240
+
+            const int n_enc_real = (std::max(1, n_real_frames) + 1) / 2;
+            const uint32_t n_tok = static_cast<uint32_t>(std::clamp(
+                (n_enc_real + c.stack_factor - 1) / c.stack_factor,
+                1,
+                (c.max_source_pos + c.stack_factor - 1) / c.stack_factor));
+            const uint32_t n_tok_pad = ((n_tok + 63u) / 64u) * 64u;
+
+            {
+                float* dst_mel = static_cast<float*>(aud_mel_.contents);
+                for (int m = 0; m < c.n_mel; ++m) {
+                    std::memcpy(dst_mel + static_cast<size_t>(m) * T_mel,
+                                mel_128x3000 + static_cast<size_t>(m) * T_mel_full,
+                                static_cast<size_t>(T_mel) * sizeof(float));
+                }
+            }
+
+            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+            if (!cb) { err = "audio GPU: commandBuffer failed"; return false; }
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) { err = "audio GPU: computeCommandEncoder failed"; return false; }
+
+            auto enc_gemm = [&](const AudioTensorView& w, const AudioTensorView* b, id<MTLBuffer> X_f16, id<MTLBuffer> Y,
+                                uint32_t T, uint32_t K, uint32_t N, bool gelu, bool resid) {
+                AudioGemmParams gp{w.byte_off, b ? b->byte_off : 0ull, T, K, N, b ? 1u : 0u, gelu ? 1u : 0u, resid ? 1u : 0u};
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:X_f16 offset:0 atIndex:1];
+                [enc setBuffer:Y offset:0 atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                if (has_mpp_ && pso_aud_gemm_mpp_ && (N % 64u == 0u) && (K % 64u == 0u)) {
+                    [enc setComputePipelineState:pso_aud_gemm_mpp_];
+                    [enc dispatchThreadgroups:MTLSizeMake(N / 64u, (T + 63u) / 64u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:pso_aud_gemm_mma_];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (T + 31u) / 32u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+            };
+
+            // 1. Conv1d.1 (128 -> 1280, k=3, s=1, pad=1) + bias + GELU_ERF
+            {
+                AudioIm2ColParams ip{static_cast<uint32_t>(c.n_mel), T_mel, T_mel, 1u, 0u};
+                const uint32_t K1 = static_cast<uint32_t>(c.n_mel) * 3u;
+                const uint32_t T_mel_pad = ((T_mel + 63u) / 64u) * 64u;
+                [enc setComputePipelineState:pso_aud_im2col_];
+                [enc setBuffer:aud_mel_ offset:0 atIndex:0];
+                [enc setBuffer:aud_col_ offset:0 atIndex:1];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(K1, T_mel_pad, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                enc_gemm(ae.conv1_w(), &ae.conv1_b(), aud_col_, aud_c1_, T_mel, K1, D, true, false);
+            }
+
+            // 2. Conv1d.2 (1280 -> 1280, k=3, s=2, pad=1) + bias + GELU_ERF + pos_embd
+            {
+                AudioIm2ColParams ip{D, T_mel, T_enc, 2u, 1u};
+                const uint32_t K2 = D * 3u;
+                [enc setComputePipelineState:pso_aud_im2col_];
+                [enc setBuffer:aud_c1_ offset:0 atIndex:0];
+                [enc setBuffer:aud_col_ offset:0 atIndex:1];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(K2, T_enc_pad, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                enc_gemm(ae.conv2_w(), &ae.conv2_b(), aud_col_, aud_x_, T_enc, K2, D, true, false);
+
+                uint64_t pos_off = ae.pos_embd().byte_off;
+                uint32_t pdims[2] = {T_enc, D};
+                [enc setComputePipelineState:pso_aud_pos_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_x_ offset:0 atIndex:1];
+                [enc setBytes:&pos_off length:sizeof(pos_off) atIndex:2];
+                [enc setBytes:pdims length:sizeof(pdims) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D, T_enc, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            }
+
+            // 3. 32 Whisper-Large-V3-Turbo Encoder Transformer Layers
+            for (int l = 0; l < c.n_layers; ++l) {
+                const auto& lv = ae.layers()[static_cast<size_t>(l)];
+
+                // LN1 -> half [1536, 1280]
+                AudioLnParams lp1{lv.ln1_w.byte_off, lv.ln1_b.byte_off, T_enc, D, c.ln_eps};
+                [enc setComputePipelineState:pso_aud_ln_f16_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_x_ offset:0 atIndex:1];
+                [enc setBuffer:aud_ln_f16_ offset:0 atIndex:2];
+                [enc setBytes:&lp1 length:sizeof(lp1) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T_enc_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // Q, K (no bias), V
+                enc_gemm(lv.q_w, &lv.q_b, aud_ln_f16_, aud_q_, T_enc, D, D, false, false);
+                enc_gemm(lv.k_w, nullptr, aud_ln_f16_, aud_k_, T_enc, D, D, false, false);
+                enc_gemm(lv.v_w, &lv.v_b, aud_ln_f16_, aud_v_, T_enc, D, D, false, false);
+
+                // Bidirectional Multi-Head Attention -> half [1536, 1280]
+                AudioAttnParams ap{T_enc, D, H, HD, 1.0f / std::sqrt(static_cast<float>(HD))};
+                [enc setComputePipelineState:pso_aud_attn_];
+                [enc setBuffer:aud_q_ offset:0 atIndex:0];
+                [enc setBuffer:aud_k_ offset:0 atIndex:1];
+                [enc setBuffer:aud_v_ offset:0 atIndex:2];
+                [enc setBuffer:aud_ao_ offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(H, (T_enc + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // O-proj + residual into aud_x_
+                enc_gemm(lv.o_w, &lv.o_b, aud_ao_, aud_x_, T_enc, D, D, false, true);
+
+                // LN2 -> half [1536, 1280]
+                AudioLnParams lp2{lv.ln2_w.byte_off, lv.ln2_b.byte_off, T_enc, D, c.ln_eps};
+                [enc setComputePipelineState:pso_aud_ln_f16_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_x_ offset:0 atIndex:1];
+                [enc setBuffer:aud_ln_f16_ offset:0 atIndex:2];
+                [enc setBytes:&lp2 length:sizeof(lp2) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T_enc_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // FFN up + GELU_ERF -> aud_ff_ [1500, 5120] -> half [1536, 5120]
+                enc_gemm(lv.ffn_up_w, &lv.ffn_up_b, aud_ln_f16_, aud_ff_, T_enc, D, F, true, false);
+                uint32_t fdims[2] = {T_enc, F};
+                [enc setComputePipelineState:pso_aud_to_f16_];
+                [enc setBuffer:aud_ff_ offset:0 atIndex:0];
+                [enc setBuffer:aud_ff_f16_ offset:0 atIndex:1];
+                [enc setBytes:fdims length:sizeof(fdims) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(F, T_enc_pad, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+                // FFN down + residual into aud_x_
+                enc_gemm(lv.ffn_down_w, &lv.ffn_down_b, aud_ff_f16_, aud_x_, T_enc, F, D, false, true);
+            }
+
+            // 4. Post-LayerNorm (only need first n_tok * stack_factor frames, or all T_enc)
+            {
+                const uint32_t need_enc = std::min<uint32_t>(T_enc, n_tok * static_cast<uint32_t>(c.stack_factor));
+                AudioLnParams plp{ae.post_ln_w().byte_off, ae.post_ln_b().byte_off, need_enc, D, c.ln_eps};
+                [enc setComputePipelineState:pso_aud_ln_f32_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_x_ offset:0 atIndex:1];
+                [enc setBuffer:aud_post_ offset:0 atIndex:2];
+                [enc setBytes:&plp length:sizeof(plp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(need_enc, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            // 5. Ultravox v0.6 Projector (trimmed to exact real n_tok!)
+            //    Stack 8 -> RMSNorm(10240) -> linear_1(10240->4096) -> SwiGLU_swapped(2048) -> RMSNorm(2048) -> linear_2(2048->2048)
+            {
+                AudioStackParams sp{ae.mm_norm_pre_w().byte_off, T_enc, n_tok, D, static_cast<uint32_t>(c.stack_factor), c.rms_eps};
+                [enc setComputePipelineState:pso_aud_stack_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_post_ offset:0 atIndex:1];
+                [enc setBuffer:aud_stk_f16_ offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tok_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_gemm(ae.mm_mlp1_w(), nullptr, aud_stk_f16_, aud_m1_, n_tok, S, PM, false, false);
+
+                AudioSwigluParams swp{ae.mm_norm_mid_w().byte_off, n_tok, P, c.rms_eps};
+                [enc setComputePipelineState:pso_aud_swiglu_];
+                [enc setBuffer:buf_audio_mmproj_ offset:0 atIndex:0];
+                [enc setBuffer:aud_m1_ offset:0 atIndex:1];
+                [enc setBuffer:aud_m1_f16_ offset:0 atIndex:2];
+                [enc setBytes:&swp length:sizeof(swp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_tok_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                enc_gemm(ae.mm_mlp2_w(), nullptr, aud_m1_f16_, aud_out_, n_tok, P, P, false, false);
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) {
+                err = "audio GPU: Metal command buffer error";
+                return false;
+            }
+
+            out.n_tokens = static_cast<int>(n_tok);
+            out.merge_w = 0;
+            out.merge_h = 0;
+            out.n_temporal = 1;
+            out.embeddings.resize(static_cast<size_t>(n_tok) * static_cast<size_t>(P));
+            std::memcpy(out.embeddings.data(), aud_out_.contents, out.embeddings.size() * sizeof(float));
+            return true;
+        }
+    }
+
     // ========================================================================
     // GPU-Accelerated Vision Encoder (27 ViT layers + 2x2 Merger in ONE CB!)
     // ========================================================================
@@ -3281,6 +3612,21 @@ private:
     id<MTLComputePipelineState> pso_vit_gemm_direct_ = nil;
     id<MTLBuffer> vit_bf16_ = nil;
     id<MTLComputePipelineState> pso_vit_attn_ = nil;
+    id<MTLComputePipelineState> pso_aud_im2col_ = nil;
+    id<MTLComputePipelineState> pso_aud_pos_ = nil;
+    id<MTLComputePipelineState> pso_aud_ln_f16_ = nil;
+    id<MTLComputePipelineState> pso_aud_ln_f32_ = nil;
+    id<MTLComputePipelineState> pso_aud_to_f16_ = nil;
+    id<MTLComputePipelineState> pso_aud_gemm_mma_ = nil;
+    id<MTLComputePipelineState> pso_aud_gemm_mpp_ = nil;
+    id<MTLComputePipelineState> pso_aud_attn_ = nil;
+    id<MTLComputePipelineState> pso_aud_stack_ = nil;
+    id<MTLComputePipelineState> pso_aud_swiglu_ = nil;
+    id<MTLBuffer> buf_audio_mmproj_ = nil;
+    id<MTLBuffer> aud_mel_ = nil, aud_col_ = nil, aud_c1_ = nil;
+    id<MTLBuffer> aud_x_ = nil, aud_ln_f16_ = nil, aud_q_ = nil, aud_k_ = nil, aud_v_ = nil, aud_ao_ = nil;
+    id<MTLBuffer> aud_ff_ = nil, aud_ff_f16_ = nil, aud_post_ = nil;
+    id<MTLBuffer> aud_stk_f16_ = nil, aud_m1_ = nil, aud_m1_f16_ = nil, aud_out_ = nil;
     id<MTLComputePipelineState> pso_vit_rope_ = nil;
 
     // GPU Vision Encoder buffers (zero-copy mmproj + reusable scratch)

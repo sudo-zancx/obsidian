@@ -63,7 +63,8 @@ bool ObsidianEngine::init(
     int cpu_threads,
     std::string& err,
     bool enable_dflash2,
-    int n_slots)
+    int n_slots,
+    const std::string& audio_mmproj_path)
 {
     ModelConfig tmp_cfg;
     plan_ = plan_memory_for_apple_silicon(tmp_cfg, profile, max_ctx, kv_fmt);
@@ -113,6 +114,21 @@ bool ObsidianEngine::init(
             }
         } else {
             std::fprintf(stderr, "[obsidian] vision disabled: %s\n", verr.c_str());
+        }
+    }
+
+    audio_gpu_ = false;
+    if (!audio_mmproj_path.empty()) {
+        std::string aerr;
+        if (audio_.load_gguf(audio_mmproj_path, aerr)) {
+            std::string agerr;
+            if (backend_->init_audio_gpu(audio_, agerr)) {
+                audio_gpu_ = true;
+            } else {
+                std::fprintf(stderr, "[obsidian] native audio GPU disabled: %s\n", agerr.c_str());
+            }
+        } else {
+            std::fprintf(stderr, "[obsidian] native audio disabled: %s\n", aerr.c_str());
         }
     }
 
@@ -373,6 +389,66 @@ bool ObsidianEngine::warmup_system_prompt(const std::string& sys_text, int& out_
     gpu_cv_.notify_all();
 
     out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return ok;
+}
+
+bool ObsidianEngine::encode_audio(
+    const std::vector<float>& pcm16k,
+    uint64_t media_hash,
+    EncodedImage& out,
+    double& out_media_ms,
+    std::string& err,
+    const std::atomic<bool>* cancel_flag)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    out_media_ms = 0.0;
+    if (!audio_.loaded() || !audio_gpu_) { err = "native audio encoder not loaded"; return false; }
+    if (pcm16k.empty()) { err = "empty PCM audio"; return false; }
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (media_hash != 0) {
+            for (const auto& entry : media_cache_) {
+                if (entry.hash == media_hash) {
+                    out = entry.enc;
+                    out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Compute Whisper 128-bin log-mel spectrogram on CPU (<1.5 ms, without holding GPU lock!)
+    std::vector<float> mel;
+    int real_frames = 0, n_tok = 0;
+    if (!audio_.compute_whisper_mel(pcm16k.data(), pcm16k.size(), mel, real_frames, n_tok)) {
+        err = "audio: mel spectrogram failed";
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lk(mu_);
+    while (gpu_busy_ || aside_waiting_ > 0) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            err = "audio encode cancelled";
+            return false;
+        }
+        gpu_cv_.wait_for(lk, std::chrono::milliseconds(5));
+    }
+    gpu_busy_ = true;
+    lk.unlock();
+
+    bool ok = backend_->encode_audio_gpu(audio_, mel.data(), real_frames, out, err);
+
+    lk.lock();
+    gpu_busy_ = false;
+    if (ok && media_hash != 0) {
+        media_cache_.push_back({media_hash, out});
+        while (media_cache_.size() > 64) media_cache_.pop_front();
+    }
+    lk.unlock();
+    gpu_cv_.notify_all();
+
+    out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return ok;
 }
 
@@ -775,6 +851,12 @@ bool ObsidianEngine::generate_multimodal(
     size_t prev_turn_ckpt_pos = 0;
     size_t last_im_end_pos = 0;
     size_t last_vis_end_pos = 0;
+    for (const auto& vs : visual_spans) {
+        const size_t span_end = static_cast<size_t>(vs.token_pos + vs.n_tokens);
+        if (span_end > last_vis_end_pos && span_end < prompt_tokens.size()) {
+            last_vis_end_pos = span_end;
+        }
+    }
     if (im_end >= 0 && prompt_tokens.size() > 20) {
         for (size_t i = 0; i < prompt_tokens.size(); ++i) {
             if (prompt_tokens[i] == im_end && i + 4 < prompt_tokens.size()) {

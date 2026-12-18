@@ -12,5 +12,6 @@
     "served_model": "qwen4-35b-a3b",
     "enable_thinking": true,
     "sys_cache_file": "./cache/last_sys_prompt.txt"
-  }
+  },
+  "audio_mmproj": "./models/mmproj-qwen4-35b-a3b-ultravox-0.6-f16.gguf"
 }

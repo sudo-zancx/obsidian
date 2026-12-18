@@ -25,6 +25,7 @@ set(CORE_SOURCES
     src/core/engine.cpp
     src/spec/dflash2.cpp
     src/vision/vision.cpp
+    src/audio/audio.cpp
     src/cpu/cpu_backend.cpp
     src/serve/http_server.cpp
 )
@@ -76,6 +77,7 @@ if(OBSIDIAN_HAS_METAL)
             prefill_gemm
             dflash2
             vision
+            audio
         )
         set(AIR_FILES "")
         foreach(SH ${METAL_SHADERS})

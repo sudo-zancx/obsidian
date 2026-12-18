@@ -1,5 +1,6 @@
 #include "obsidian/server.hpp"
 #include "obsidian/vision.hpp"
+#include "obsidian/audio.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -713,6 +714,7 @@ void extract_tool_calls(const std::string& raw_text, std::string& clean_text, st
 struct PromptPiece {
     bool is_image = false;
     bool is_video = false;
+    bool is_audio = false;
     std::string text;
     EncodedImage encoded;
     uint64_t media_hash = 0;
@@ -878,10 +880,6 @@ bool append_content_pieces(
             pp.media_hash = vhash;
             out_pieces.push_back(std::move(pp));
         } else if (type == "input_audio" || type == "audio_url" || type == "audio") {
-            if (no_stt_bridge) {
-                err = "active model has no native audio encoder (x_router_passthrough disables STT bridge)";
-                return false;
-            }
             std::string raw_val;
             std::string fmt = "wav";
             if (type == "input_audio") {
@@ -924,21 +922,60 @@ bool append_content_pieces(
                         else if (hl.find("pcm") != std::string::npos) fmt = "pcm16";
                     }
                 }
-                std::vector<uint8_t> ab;
-                std::string derr;
-                if (!decode_data_uri(raw_val, ab, derr)) {
-                    err = "audio decode failed: " + derr;
-                    return false;
+                if (engine.audio_active()) {
+                    // Native GPU Audio Embeddings (Whisper-Large-V3-Turbo + Ultravox 0.6 -> Qwen4-35B-A3B-v3.1!)
+                    const uint64_t ahash = fnv1a_64(reinterpret_cast<const uint8_t*>(raw_val.data()), raw_val.size()) ^ 0x415544494FULL;
+                    EncodedImage enc;
+                    if (engine.lookup_media_cache(ahash, enc)) {
+                        PromptPiece pp;
+                        pp.is_image = true;
+                        pp.is_audio = true;
+                        pp.encoded = std::move(enc);
+                        pp.media_hash = ahash;
+                        out_pieces.push_back(std::move(pp));
+                        continue;
+                    }
+                    std::vector<uint8_t> ab;
+                    std::string derr;
+                    if (!decode_data_uri(raw_val, ab, derr)) {
+                        err = "audio decode failed: " + derr;
+                        return false;
+                    }
+                    std::vector<float> pcm16k;
+                    if (!decode_audio_memory(ab.data(), ab.size(), fmt, pcm16k, derr)) {
+                        err = "audio PCM decode failed: " + derr;
+                        return false;
+                    }
+                    double ams = 0.0;
+                    if (!engine.encode_audio(pcm16k, ahash, enc, ams, err, cancel_flag)) return false;
+                    total_media_ms += ams;
+                    PromptPiece pp;
+                    pp.is_image = true;
+                    pp.is_audio = true;
+                    pp.encoded = std::move(enc);
+                    pp.media_hash = ahash;
+                    out_pieces.push_back(std::move(pp));
+                } else {
+                    if (no_stt_bridge) {
+                        err = "native audio encoder not loaded (x_router_passthrough disables STT bridge)";
+                        return false;
+                    }
+                    std::vector<uint8_t> ab;
+                    std::string derr;
+                    if (!decode_data_uri(raw_val, ab, derr)) {
+                        err = "audio decode failed: " + derr;
+                        return false;
+                    }
+                    std::string transcript;
+                    double ams = 0.0;
+                    std::string aerr;
+                    if (!transcribe_audio_local(ab, fmt, transcript, ams, aerr)) {
+                        err = aerr;
+                        return false;
+                    }
+                    total_media_ms += ams;
+                    push_text(transcript.empty() ? "\n[Audio transcript]: [silence]\n" : ("\n[Audio transcript]: " + transcript + "\n"));
                 }
-                std::string transcript;
-                double ams = 0.0;
-                std::string aerr;
-                if (!transcribe_audio_local(ab, fmt, transcript, ams, aerr)) {
-                    err = aerr;
-                    return false;
-                }
-                total_media_ms += ams;
-                push_text(transcript.empty() ? "\n[Audio transcript]: [silence]\n" : ("\n[Audio transcript]: " + transcript + "\n"));
             }
         } else if (auto* t = blk.get("text")) {
             push_text(t->as_str());
@@ -1146,7 +1183,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
             + ",\"vision_gpu\":" + (engine.vision_on_gpu() ? "true" : "false")
-            + ",\"audio\":false,\"audio_stt_bridge\":" + (local_audio_available() ? "true" : "false")
+            + ",\"audio\":" + (engine.audio_active() ? "true" : "false") + ",\"audio_gpu\":" + (engine.audio_on_gpu() ? "true" : "false")
             + ",\"tools\":true"
             + ",\"slots\":" + std::to_string(m.num_slots)
             + ",\"active_requests\":" + std::to_string(m.active_requests)
@@ -1163,7 +1200,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
           << "},\"total_slots\":" << m.num_slots
           << ",\"modalities\":{\"vision\":" << (engine.vision_active() ? "true" : "false")
           << ",\"video\":" << (engine.vision_active() ? "true" : "false")
-          << ",\"audio\":false,\"audio_stt_bridge\":" << (local_audio_available() ? "true" : "false")
+          << ",\"audio\":" << (engine.audio_active() ? "true" : "false")
           << "}}";
         send_json_resp(cli, 200, "OK", o.str());
         return;
@@ -1205,13 +1242,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
     }
 
     if (path == "/v1/models") {
-        const bool aud_ok = local_audio_available();
         std::ostringstream o;
         o << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_escape(cfg.served_model)
           << "\",\"object\":\"model\",\"owned_by\":\"obsidian\",\"context_length\":" << engine.plan().max_ctx
           << ",\"capabilities\":{\"tools\":true,\"vision\":" << (engine.vision_active() ? "true" : "false")
           << ",\"video\":" << (engine.vision_active() ? "true" : "false")
-          << ",\"audio\":false,\"audio_stt_bridge\":" << (aud_ok ? "true" : "false") << "}}]}";
+          << ",\"audio\":" << (engine.audio_active() ? "true" : "false") << "}}]}";
         send_json_resp(cli, 200, "OK", o.str());
         return;
     }
@@ -1424,7 +1460,14 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         parse_stops(req.get("stop"));
         parse_stops(req.get("stop_sequences"));
 
-        bool think = cfg.enable_thinking;
+        bool has_native_audio = false;
+        for (const auto& tr : turns) {
+            for (const auto& p : tr.pieces) {
+                if (p.is_audio) { has_native_audio = true; break; }
+            }
+            if (has_native_audio) break;
+        }
+        bool think = has_native_audio ? false : cfg.enable_thinking;
         if (auto* et = req.get("enable_thinking")) think = et->as_bool(think);
         if (auto* re = req.get("reasoning_effort")) {
             const std::string eff = re->as_str();
@@ -1471,6 +1514,17 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             for (const auto& p : tr.pieces) {
                 if (!p.is_image) {
                     append_text_tokens(p.text);
+                } else if (p.is_audio) {
+                    VisualEmbedSpan span;
+                    span.token_pos  = static_cast<int>(ids.size());
+                    span.n_tokens   = p.encoded.n_tokens;
+                    span.merge_w    = 0;
+                    span.merge_h    = 0;
+                    span.n_temporal = 1;
+                    span.embeddings = p.encoded.embeddings.data();
+                    span.media_hash = p.media_hash;
+                    visual_spans.push_back(span);
+                    ids.insert(ids.end(), static_cast<size_t>(p.encoded.n_tokens), engine.audio_ple_id());
                 } else {
                     ids.push_back(vis_start_id);
                     VisualEmbedSpan span;

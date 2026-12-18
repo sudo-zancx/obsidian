@@ -237,14 +237,15 @@ int main(int argc, char** argv) {
     std::string err;
     std::printf("[obsidian] Loading %s ...\n", rc.model_path.c_str());
     std::fflush(stdout);
-    if (!engine.init(rc.model_path, rc.profile, rc.max_ctx, rc.kv_format, rc.force_cpu, rc.cpu_threads, err, rc.use_dflash2, (cmd == "serve" ? rc.slots : 1))) {
+    if (!engine.init(rc.model_path, rc.profile, rc.max_ctx, rc.kv_format, rc.force_cpu, rc.cpu_threads, err, rc.use_dflash2, (cmd == "serve" ? rc.slots : 1), rc.audio_mmproj_path)) {
         std::fprintf(stderr, "ERROR: %s\n", err.c_str());
         return 1;
     }
-    std::printf("[obsidian] Ready | backend=%s | dflash2=%s | vision=%s | %s\n",
+    std::printf("[obsidian] Ready | backend=%s | dflash2=%s | vision=%s | audio=%s | %s\n",
                 engine.backend().name().c_str(),
                 engine.dflash2_active() ? (engine.dflash2_on_gpu() ? "gpu" : "cpu") : "off",
                 engine.vision_active() ? (engine.vision_on_gpu() ? "gpu" : "cpu") : "off",
+                engine.audio_active() ? "gpu" : "off",
                 engine.plan().summary().c_str());
     std::fflush(stdout);
 

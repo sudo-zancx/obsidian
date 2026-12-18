@@ -9,6 +9,7 @@ namespace obsidian {
 
 struct RunConfig {
     std::string model_path;
+    std::string audio_mmproj_path;
     MemProfile  profile = MemProfile::AUTO;
     KvFormat    kv_format = KvFormat::NVFP4;
     int         max_ctx = 524288;

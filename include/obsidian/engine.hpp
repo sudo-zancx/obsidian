@@ -6,6 +6,7 @@
 #include "obsidian/session_pool.hpp"
 #include "obsidian/tokenizer.hpp"
 #include "obsidian/vision.hpp"
+#include "obsidian/audio.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -75,7 +76,8 @@ public:
         int cpu_threads,
         std::string& err,
         bool enable_dflash2 = true,
-        int n_slots = 1);
+        int n_slots = 1,
+        const std::string& audio_mmproj_path = {});
 
     const Qwen4Model&   model()     const { return model_; }
     const BpeTokenizer& tokenizer() const { return tokenizer_; }
@@ -85,6 +87,9 @@ public:
     bool dflash2_on_gpu() const { return dflash2_gpu_; }
     bool vision_active()  const { return vision_.loaded(); }
     bool vision_on_gpu()  const { return vision_gpu_; }
+    bool audio_active()   const { return audio_.loaded() && audio_gpu_; }
+    bool audio_on_gpu()   const { return audio_gpu_; }
+    int  audio_ple_id()   const { return audio_.cfg().ple_media_id; }
     EngineMetrics metrics() const;
 
     // Fast lock-guarded media cache lookup/store (checked before base64/JPEG decode!)
@@ -95,6 +100,14 @@ public:
     bool warmup_system_prompt(const std::string& sys_text, int& out_tokens, double& out_ms, std::string& err);
 
     // Encode a video clip as native Qwen4 temporal frame pairs (Conv3d + 3D M-RoPE) with LRU cache
+    bool encode_audio(
+        const std::vector<float>& pcm16k,
+        uint64_t media_hash,
+        EncodedImage& out,
+        double& out_media_ms,
+        std::string& err,
+        const std::atomic<bool>* cancel_flag = nullptr);
+
     bool encode_video_frames(
         const std::vector<RgbImage>& frames,
         uint64_t media_hash,
@@ -154,6 +167,8 @@ private:
     bool dflash2_gpu_ = false;
     VisionEncoder vision_;
     bool vision_gpu_ = false;
+    AudioEncoder audio_;
+    bool audio_gpu_ = false;
     struct MediaCacheEntry { uint64_t hash = 0; EncodedImage enc; };
     std::deque<MediaCacheEntry> media_cache_;
     std::unique_ptr<ComputeBackend> backend_;

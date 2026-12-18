@@ -40,6 +40,21 @@ bool load_run_config_json(const std::string& path, RunConfig& cfg, std::string& 
             }
         }
     }
+    if (auto* v = root.get("audio_mmproj")) {
+        cfg.audio_mmproj_path = v->as_str();
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path ap(cfg.audio_mmproj_path);
+        if (!cfg.audio_mmproj_path.empty() && ap.is_relative() && !fs::exists(ap, ec)) {
+            fs::path cfg_dir = fs::weakly_canonical(fs::path(path), ec).parent_path();
+            if (!cfg_dir.empty()) {
+                fs::path c1 = cfg_dir / ap;
+                fs::path c2 = cfg_dir.parent_path() / ap;
+                if (fs::exists(c1, ec)) cfg.audio_mmproj_path = fs::weakly_canonical(c1, ec).string();
+                else if (fs::exists(c2, ec)) cfg.audio_mmproj_path = fs::weakly_canonical(c2, ec).string();
+            }
+        }
+    }
     if (auto* v = root.get("profile")) {
         const std::string p = v->as_str();
         if (p == "36g" || p == "36gb") cfg.profile = MemProfile::M5_36GB;
