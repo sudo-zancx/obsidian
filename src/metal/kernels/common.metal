@@ -17,6 +17,11 @@ constant float kValuesFp4F[16] = {
     0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
 };
 
+constant half kValuesFp4H[16] = {
+    0.0h, 1.0h, 2.0h, 3.0h, 4.0h, 6.0h, 8.0h, 12.0h,
+    0.0h, -1.0h, -2.0h, -3.0h, -4.0h, -6.0h, -8.0h, -12.0h
+};
+
 // Exact FP16 LUTs for UE4M3 (with 0.5x baked in) and signed OCP FP8 E4M3FN (0.0 round-trip error)
 constant half kUe4M3HalfLut[128] = {
     0.0h, 0.0009765625h, 0.001953125h, 0.0029296875h, 0.00390625h, 0.0048828125h, 0.005859375h, 0.0068359375h,
@@ -121,6 +126,22 @@ inline void tg_fwht256(threadgroup float* tg, uint tid) {
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     tg[tid] *= (1.0f / 16.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// In-place 128-thread FWHT-256 (100% active lanes, 2 elements per thread)
+inline void tg_fwht256_128(threadgroup float* tg, uint tid) {
+    for (uint len = 1u; len < 256u; len <<= 1u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint pair = (tid / len) * (len << 1u) + (tid % len);
+        const float u = tg[pair];
+        const float v = tg[pair + len];
+        tg[pair]       = u + v;
+        tg[pair + len] = u - v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg[tid]        *= (1.0f / 16.0f);
+    tg[tid + 128u] *= (1.0f / 16.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 

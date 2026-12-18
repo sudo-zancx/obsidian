@@ -296,6 +296,85 @@ bool ObsidianEngine::eval_prompt_logits(
     return true;
 }
 
+bool ObsidianEngine::lookup_media_cache(uint64_t media_hash, EncodedImage& out) const {
+    if (media_hash == 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& entry : media_cache_) {
+        if (entry.hash == media_hash) {
+            out = entry.enc;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ObsidianEngine::store_media_cache(uint64_t media_hash, const EncodedImage& enc) {
+    if (media_hash == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& entry : media_cache_) {
+        if (entry.hash == media_hash) return;
+    }
+    if (media_cache_.size() >= 64) media_cache_.pop_front();
+    media_cache_.push_back({media_hash, enc});
+}
+
+bool ObsidianEngine::warmup_system_prompt(const std::string& sys_text, int& out_tokens, double& out_ms, std::string& err) {
+    out_tokens = 0;
+    out_ms = 0.0;
+    if (sys_text.empty() || !backend_ || pool_.num_slots() <= 0) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string formatted = "<|im_start|>system\n" + sys_text + "<|im_end|>\n";
+    auto sys_ids = tokenizer_.encode(formatted, true);
+    const int32_t im_end = tokenizer_.im_end_id();
+    size_t ckpt_len = sys_ids.size();
+    if (im_end >= 0) {
+        for (size_t i = 0; i < sys_ids.size(); ++i) {
+            if (sys_ids[i] == im_end && i + 1 >= 16) {
+                ckpt_len = i + 1;
+                break;
+            }
+        }
+    }
+    if (ckpt_len < 16 || static_cast<int>(ckpt_len) >= plan_.max_ctx - 64) return true;
+    sys_ids.resize(ckpt_len);
+
+    std::unique_lock<std::mutex> lk(mu_);
+    if (gpu_busy_) return true;
+    gpu_busy_ = true;
+    SessionSlot& sl = pool_.slot(0);
+    sl.pinned = true;
+    lk.unlock();
+
+    sl.handle->reset();
+    sl.handle->set_mrope(nullptr, 0, 0);
+    const bool ok = backend_->forward_prompt(
+        *sl.handle, sys_ids.data(), static_cast<int>(sys_ids.size()), 0, nullptr, nullptr, err);
+    if (ok) {
+        sl.handle->save_checkpoint(0);
+        sl.cached_tokens = sys_ids;
+        sl.cached_media.clear();
+        sl.ckpt_tokens[0] = sys_ids;
+        sl.ckpt_media[0].clear();
+        for (int k = 1; k < SessionSlot::kMaxCkpts; ++k) {
+            sl.ckpt_tokens[k].clear();
+            sl.ckpt_media[k].clear();
+        }
+        sl.session_id.clear();
+        out_tokens = static_cast<int>(sys_ids.size());
+    } else {
+        sl.handle->reset();
+    }
+
+    lk.lock();
+    sl.pinned = false;
+    gpu_busy_ = false;
+    lk.unlock();
+    gpu_cv_.notify_all();
+
+    out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return ok;
+}
+
 bool ObsidianEngine::encode_image_rgb(
     const RgbImage& img,
     uint64_t media_hash,
@@ -350,7 +429,7 @@ bool ObsidianEngine::encode_image_rgb(
             if (entry.hash == media_hash) { exists = true; break; }
         }
         if (!exists) {
-            if (media_cache_.size() >= 32) media_cache_.pop_front();
+            if (media_cache_.size() >= 64) media_cache_.pop_front();
             media_cache_.push_back({media_hash, out});
         }
     }
@@ -441,7 +520,8 @@ bool ObsidianEngine::generate_multimodal(
     aside_wait_guard.clear();
 
     SamplingParams sp = sp_in;
-    sp.max_tokens = std::clamp(sp.max_tokens, 1, std::max(1, plan_.max_ctx - static_cast<int>(prompt_tokens.size())));
+    const bool prefill_only = (sp.max_tokens <= 0);
+    sp.max_tokens = prefill_only ? 0 : std::clamp(sp.max_tokens, 1, std::max(1, plan_.max_ctx - static_cast<int>(prompt_tokens.size())));
     if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) sp.temperature = 0.0f;
     if (sp.temperature <= 0.0f) sp.greedy = true;
 
@@ -528,7 +608,7 @@ bool ObsidianEngine::generate_multimodal(
         sl.handle->reset();
         sl.cached_tokens.clear();
         sl.cached_media.clear();
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < SessionSlot::kMaxCkpts; ++k) {
             sl.ckpt_tokens[k].clear();
             sl.ckpt_media[k].clear();
         }
@@ -598,12 +678,15 @@ bool ObsidianEngine::generate_multimodal(
     //   ckpt[1] = end of ALL COMPLETED PRIOR TURNS (second-to-last <|im_end|>, right before the current user turn
     //             that changes on every partial speech update!). Falls back to last <|im_end|> only if <= 1 boundary.
     const int32_t im_end = tokenizer_.im_end_id();
+    const auto vis_end_ids_v = tokenizer_.encode("<|vision_end|>", true);
+    const int32_t vis_end_id = vis_end_ids_v.empty() ? 248054 : vis_end_ids_v[0];
     size_t sys_ckpt_pos = 0;
     size_t prev_turn_ckpt_pos = 0;
     size_t last_im_end_pos = 0;
+    size_t last_vis_end_pos = 0;
     if (im_end >= 0 && prompt_tokens.size() > 20) {
-        for (size_t i = 0; i + 4 < prompt_tokens.size(); ++i) {
-            if (prompt_tokens[i] == im_end) {
+        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+            if (prompt_tokens[i] == im_end && i + 4 < prompt_tokens.size()) {
                 const size_t boundary = i + 1;
                 if (sys_ckpt_pos == 0 && boundary >= 16) {
                     sys_ckpt_pos = boundary;
@@ -613,23 +696,40 @@ bool ObsidianEngine::generate_multimodal(
                 }
                 last_im_end_pos = boundary;
             }
+            if (prompt_tokens[i] == vis_end_id && i + 1 < prompt_tokens.size()) {
+                last_vis_end_pos = i + 1;
+            }
         }
     }
-    const size_t turn_ckpt_pos = (prev_turn_ckpt_pos > sys_ckpt_pos) ? prev_turn_ckpt_pos : last_im_end_pos;
+    const size_t turn_ckpt_pos = (prev_turn_ckpt_pos > sys_ckpt_pos) ? prev_turn_ckpt_pos : 0;
+    // Save vision-end checkpoint whenever a screenshot sits after prev_turn_ckpt_pos (instant read-ahead reuse!)
+    const size_t vis_ckpt_pos = (last_vis_end_pos > std::max(sys_ckpt_pos, turn_ckpt_pos)) ? last_vis_end_pos : 0;
+    // Save final <|im_end|> checkpoint whenever it advances past sys/prev_turn/vis boundaries
+    const size_t tail_im_ckpt_pos = (last_im_end_pos > std::max({sys_ckpt_pos, turn_ckpt_pos, vis_ckpt_pos})) ? last_im_end_pos : 0;
 
-    // Build ordered prefill segments ending at sys_ckpt_pos (ckpt 0), turn_ckpt_pos (ckpt 1), and prompt end
+    auto ckpt_matches = [&](int cid, size_t pos) -> bool {
+        if (sl.ckpt_tokens[cid].size() != pos) return false;
+        for (size_t j = 0; j < pos; ++j) {
+            if (sl.ckpt_tokens[cid][j] != prompt_tokens[j]) return false;
+        }
+        return true;
+    };
+
+    // Build ordered prefill segments for up to 4 checkpoints (0=sys, 1=prev_turn, 2=last_vision_end, 3=last_im_end)
     struct PrefillSeg { size_t end_pos; int save_ckpt; };
     std::vector<PrefillSeg> segs;
     size_t cur_pos = common;
-    if (sys_ckpt_pos > cur_pos && sys_ckpt_pos < prompt_tokens.size() &&
-        (sl.ckpt_tokens[0].size() != sys_ckpt_pos)) {
-        segs.push_back({sys_ckpt_pos, 0});
-        cur_pos = sys_ckpt_pos;
-    }
-    if (turn_ckpt_pos > cur_pos && turn_ckpt_pos < prompt_tokens.size() &&
-        (sl.ckpt_tokens[1].size() != turn_ckpt_pos)) {
-        segs.push_back({turn_ckpt_pos, 1});
-        cur_pos = turn_ckpt_pos;
+    auto maybe_add_ckpt = [&](size_t pos, int cid) {
+        if (pos > cur_pos && pos < prompt_tokens.size() && !ckpt_matches(cid, pos)) {
+            segs.push_back({pos, cid});
+            cur_pos = pos;
+        }
+    };
+    maybe_add_ckpt(sys_ckpt_pos, 0);
+    maybe_add_ckpt(turn_ckpt_pos, 1);
+    maybe_add_ckpt(vis_ckpt_pos, 2);
+    if (prefill_only || (tail_im_ckpt_pos >= cur_pos + 96)) {
+        maybe_add_ckpt(tail_im_ckpt_pos, 3);
     }
     if (cur_pos < prompt_tokens.size()) {
         segs.push_back({prompt_tokens.size(), -1});
@@ -664,7 +764,7 @@ bool ObsidianEngine::generate_multimodal(
         return false;
     };
 
-    const int kPreemptChunk = 512;
+    const int kPreemptChunk = 1024;
     const auto t_pp0 = std::chrono::steady_clock::now();
     size_t seg_start = common;
     for (size_t si = 0; si < segs.size(); ++si) {
@@ -751,6 +851,19 @@ bool ObsidianEngine::generate_multimodal(
             dflash2_.commit(tap_buf.data(), tap_rows, static_cast<int>(prompt_tokens.size()) - tap_rows);
         }
         out.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    }
+
+    if (prefill_only) {
+        out.stop_reason = "max_tokens";
+        {
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            metrics_.total_requests++;
+            metrics_.total_prompt_tokens += static_cast<uint64_t>(out.prompt_tokens);
+            metrics_.total_cached_tokens += static_cast<uint64_t>(out.cached_tokens);
+            metrics_.total_prefill_ms += out.prefill_ms;
+        }
+        sync_pool_metrics();
+        return true;
     }
 
     std::mt19937_64 rng(sp.seed);

@@ -13,6 +13,8 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <fstream>
+#include <deque>
 #include <thread>
 #include <vector>
 
@@ -551,19 +553,27 @@ bool append_content_pieces(
             if (url.empty()) { push_text("[image]"); continue; }
             if (!engine.vision_active()) { push_text("[image]"); continue; }
 
+            const uint64_t uhash = fnv1a_64(reinterpret_cast<const uint8_t*>(url.data()), url.size()) ^ (static_cast<uint64_t>(max_pixels) << 32);
+            EncodedImage enc;
+            if (engine.lookup_media_cache(uhash, enc)) {
+                PromptPiece pp;
+                pp.is_image = true;
+                pp.encoded = std::move(enc);
+                pp.media_hash = uhash;
+                out_pieces.push_back(std::move(pp));
+                continue;
+            }
             std::vector<uint8_t> raw;
             if (!decode_data_uri(url, raw, err)) return false;
-            const uint64_t mhash = fnv1a_64(raw.data(), raw.size()) ^ (static_cast<uint64_t>(max_pixels) << 32);
             RgbImage rgb;
             if (!decode_image_memory(raw.data(), raw.size(), rgb, err)) return false;
-            EncodedImage enc;
             double mms = 0.0;
-            if (!engine.encode_image_rgb(rgb, mhash, enc, mms, err, max_pixels, cancel_flag)) return false;
+            if (!engine.encode_image_rgb(rgb, uhash, enc, mms, err, max_pixels, cancel_flag)) return false;
             total_media_ms += mms;
             PromptPiece pp;
             pp.is_image = true;
             pp.encoded = std::move(enc);
-            pp.media_hash = mhash;
+            pp.media_hash = uhash;
             out_pieces.push_back(std::move(pp));
         } else if (type == "video_url") {
             std::string url;
@@ -703,6 +713,57 @@ ReadStatus read_http_request(
     return ReadStatus::OK;
 }
 
+
+struct TextTokCacheEntry {
+    uint64_t hash = 0;
+    size_t len = 0;
+    std::string text;
+    std::vector<int32_t> ids;
+};
+
+static std::vector<int32_t> cached_encode_text(const BpeTokenizer& tok, const std::string& text) {
+    if (text.size() < 64) {
+        return tok.encode(text, true);
+    }
+    static std::mutex g_tok_mu;
+    static std::deque<TextTokCacheEntry> g_tok_cache;
+    const uint64_t h = fnv1a_64(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    {
+        std::lock_guard<std::mutex> lk(g_tok_mu);
+        for (const auto& e : g_tok_cache) {
+            if (e.hash == h && e.len == text.size() && e.text == text) {
+                return e.ids;
+            }
+        }
+    }
+    auto ids = tok.encode(text, true);
+    {
+        std::lock_guard<std::mutex> lk(g_tok_mu);
+        if (g_tok_cache.size() >= 128) g_tok_cache.pop_front();
+        g_tok_cache.push_back({h, text.size(), text, ids});
+    }
+    return ids;
+}
+
+static void maybe_persist_sys_prompt(const std::string& path, const std::string& sys) {
+    if (path.empty() || sys.size() < 4096) return;
+    static std::mutex g_sys_mu;
+    static uint64_t g_last_hash = 0;
+    const uint64_t h = fnv1a_64(reinterpret_cast<const uint8_t*>(sys.data()), sys.size());
+    {
+        std::lock_guard<std::mutex> lk(g_sys_mu);
+        if (h == g_last_hash) return;
+        g_last_hash = h;
+    }
+    std::string tmp = path + ".tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (ofs) {
+        ofs.write(sys.data(), static_cast<std::streamsize>(sys.size()));
+        ofs.close();
+        std::rename(tmp.c_str(), path.c_str());
+    }
+}
+
 void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) {
     struct ConnGuard {
         sock_t s;
@@ -748,7 +809,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.10.1\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.12.0\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
@@ -783,7 +844,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.10.1\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.12.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -1041,11 +1102,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         std::vector<VisualEmbedSpan> visual_spans;
         auto append_text_tokens = [&](const std::string& s) {
             if (s.empty()) return;
-            auto seg = tok.encode(s, true);
+            auto seg = cached_encode_text(tok, s);
             ids.insert(ids.end(), seg.begin(), seg.end());
         };
 
         if (!sys.empty()) {
+            maybe_persist_sys_prompt(cfg.sys_cache_file, sys);
             append_text_tokens("<|im_start|>system\n" + sys + "<|im_end|>\n");
         }
         for (const auto& tr : turns) {

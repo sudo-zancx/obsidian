@@ -59,13 +59,12 @@ Per-token active weight reads for `Qwen4-35B-A3B` NVFP4 (`40` layers, `8` of `25
 
 Measured live on a **14-inch MacBook Pro (Apple M5 Max, 18-core CPU, 32-core GPU, 36 GB Unified Memory, 460 GB/s, macOS 26.3, `iogpu.wired_limit_mb=30720`)** running `Qwen4-35B-A3B` (`32.04 GiB` `.basalt` v2 NVFP4 pack, 100% GPU-resident):
 
-- **Autoregressive Decode (`tg128`, `--no-dflash2`, `v0.9.0`):** **`82.9 - 83.3 tok/s`** wall-clock (`10.14 ms` GPU step = `98.6 tok/s` raw GPU, up from `70.6 tok/s` in `v0.7.2` and `50.8 tok/s` in `v0.3.0`) via fused Hyper-Connection kernels (`hc_down_inject_fused`, `hc_up_fused_mix`, `hc_write_norm_fused`), super-fused NVFP4 MoE + INT8 shared-expert down projection, 2-row-per-simdgroup INT8 GEMV, zero-copy Unified Memory logits, and 8-wide NEON fast-skip top-k sampling.
-- **Zero-Cost Suffix-4gram Speculative Decode (`--no-dflash2`, `v0.9.0`):** **`87.3+ tok/s`** on short copy-and-modify code edits (`3.13 tok/round`, `0.0 ms` draft overhead), scaling higher on multi-thousand-token coding sessions.
-- **GPU DFlash2 Block-8 Speculative Decode (`tg128`, `--dflash2`):** **`125.55 tok/s`** (`7.94 accepted tok/round`, `3.86x` faster than `v0.3.0`; **`103.69 tok/s`** on C++20 code generation at `6.33 tok/round`), with automatic fallback to Suffix-4gram on fine-tuned weights whose token distribution diverges from the base drafter.
+- **Autoregressive Decode (`tg128`, `--no-dflash2`):** **`69.1 - 70.6 tok/s`** (`11.6 ms` GPU step, up from `50.8 tok/s` in `v0.3.0`).
+- **GPU DFlash2 Block-8 Speculative Decode (`tg128`, `--dflash2`):** **`125.55 tok/s`** (`7.94 accepted tok/round`, `3.86x` faster than `v0.3.0`; **`103.69 tok/s`** on real C++20 code generation at `6.33 tok/round`).
 - **Batched Prefill (`T=32`):** **`~258 tok/s`** steady-state GPU (`123.8 ms` per 32-token chunk; `88.5 tok/s` cold `pp512` including initial mmap page-in).
 - **CPU-vs-Metal Exact Parity (`test_metal_parity nvfp4`):** Exact top-1 match on batched prefill (`57590 'Paris'`), exact top-1 match on single-token decode, and **`7/7` exact GPU DFlash2 draft token matches** vs CPU reference.
-- **Zero-Xcode Runtime Metal Compilation:** Automatically compiles all 8 Metal shaders in `~2 - 4 ms` (cached) via `MTLDevice newLibraryWithSource` on CLT-only Macs when `obsidian.metallib` or `xcrun metal` is absent.
-- **Native Vision (`vision/mmproj`):** Live-verified loading all 334 embedded GGUF v3 tensors (`861.0 MiB`) and encoding images through the full 27-layer `qwen3vl_merger` ViT into `[N, 2048]` visual tokens with interleaved 3D M-RoPE (`t, h, w`) for exact multi-image spatial grounding.
+- **Zero-Xcode Runtime Metal Compilation:** Automatically compiles all 8 Metal shaders in `~2 ms` (cached) via `MTLDevice newLibraryWithSource` on CLT-only Macs when `obsidian.metallib` or `xcrun metal` is absent.
+- **Native Vision (`vision/mmproj`):** Live-verified loading all 334 embedded GGUF v3 tensors (`861.0 MiB`) and encoding images through the full 27-layer `qwen3vl_merger` ViT into `[N, 2048]` visual tokens.
 - **CI & Sanitizers:** 4/4 automated CI jobs on every push (`macOS Apple Silicon Metal`, `Ubuntu Linux`, `Ubuntu ASan + UBSan`, `Windows`) running 12 unit, fuzz, and stress suites with zero memory leaks or undefined behavior.
 
 ## Stability & Production Hardening

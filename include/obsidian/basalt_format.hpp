@@ -111,6 +111,8 @@ public:
 
     // Read arbitrary slice from file using pread / OS seek-read (thread-safe)
     bool read_at(uint64_t file_offset, void* dst, uint64_t bytes, std::string& err) const;
+    // Direct fd pread bypassing mmap VM page-table faults (thread-safe, ideal for parallel NVMe gathers)
+    bool pread_at(uint64_t file_offset, void* dst, uint64_t bytes) const;
     bool read_section(const std::string& name, std::vector<uint8_t>& out, std::string& err) const;
     bool read_section_str(const std::string& name, std::string& out, std::string& err) const;
 

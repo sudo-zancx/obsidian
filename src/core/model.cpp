@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <thread>
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -100,7 +101,7 @@ MemoryPlan plan_memory_for_apple_silicon(const ModelConfig& cfg, MemProfile req,
         // Use FWHT-rotated NVFP4 KV cache: 512K ctx = 2.8 GiB, 1M ctx = 5.6 GiB -> fits cleanly inside 28 GiB!
         p.target_wired_budget = 28ull << 30;
         p.ple_resident_ram    = false;
-        p.ple_lru_bytes       = 128ull << 20;
+        p.ple_lru_bytes       = 256ull << 20;
         p.kv_format           = KvFormat::NVFP4;
         p.max_ctx             = (requested_ctx > 0) ? std::min(requested_ctx, cfg.max_ctx_train) : 524288;
         p.kv_initial_cells    = std::min(p.max_ctx, 16384);
@@ -204,7 +205,7 @@ void PleReader::gather_token(int32_t token, const int32_t prev[2], float* out_20
             dequant_iq4_nl_row(cache_[slot].data, dst, PleConsts::kHeadDim);
             hits_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            if (file_->read_at(table_file_off_ + static_cast<uint64_t>(r) * kRowBytes, raw, kRowBytes, err)) {
+            if (file_->pread_at(table_file_off_ + static_cast<uint64_t>(r) * kRowBytes, raw, kRowBytes)) {
                 cache_[slot].row_id = r;
                 std::memcpy(cache_[slot].data, raw, kRowBytes);
                 dequant_iq4_nl_row(raw, dst, PleConsts::kHeadDim);
@@ -214,6 +215,120 @@ void PleReader::gather_token(int32_t token, const int32_t prev[2], float* out_20
             misses_.fetch_add(1, std::memory_order_relaxed);
         }
     }
+}
+
+void PleReader::gather_batch(const int32_t* tokens, int T, const int32_t prev[2], float* out_2048_x_T) {
+    if (T <= 0) return;
+    if (T == 1 || !ram_table_.empty()) {
+        int32_t win[2] = {prev[0], prev[1]};
+        for (int t = 0; t < T; ++t) {
+            gather_token(tokens[t], win, out_2048_x_T + static_cast<size_t>(t) * 2048u);
+            win[0] = win[1];
+            win[1] = tokens[t];
+        }
+        return;
+    }
+
+    // 1. Compute all T * 16 n-gram row IDs and collect unique cache misses
+    const size_t total = static_cast<size_t>(T) * PleConsts::kNumHeads;
+    std::vector<uint32_t> all_rows(total);
+    std::vector<uint32_t> miss_rows;
+    miss_rows.reserve(total / 2);
+
+    int32_t win[2] = {prev[0], prev[1]};
+    for (int t = 0; t < T; ++t) {
+        uint32_t* rptr = all_rows.data() + static_cast<size_t>(t) * PleConsts::kNumHeads;
+        compute_ngram_rows(tokens[t], win, consts_, rptr);
+        for (int h = 0; h < PleConsts::kNumHeads; ++h) {
+            const uint32_t r = rptr[h];
+            if (r < n_rows_) {
+                const uint32_t slot = (r * 2654435761u) & cache_mask_;
+                if (cache_[slot].row_id != r) {
+                    miss_rows.push_back(r);
+                }
+            }
+        }
+        win[0] = win[1];
+        win[1] = tokens[t];
+    }
+
+    // 2. Deduplicate & sort missing rows by ascending file offset -> parallel QD=12 NVMe pread!
+    if (!miss_rows.empty()) {
+        std::sort(miss_rows.begin(), miss_rows.end());
+        miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+        const size_t nm = miss_rows.size();
+        std::vector<uint8_t> fetched(nm * kRowBytes);
+        std::vector<uint8_t> fetched_ok(nm, 0);
+
+        const size_t n_threads = (nm >= 48)
+            ? std::min<size_t>(12u, std::max<size_t>(2u, nm / 16u))
+            : 1u;
+
+        auto worker = [&](size_t begin_i, size_t end_i) {
+            for (size_t i = begin_i; i < end_i; ++i) {
+                const uint32_t r = miss_rows[i];
+                if (file_->pread_at(table_file_off_ + static_cast<uint64_t>(r) * kRowBytes,
+                                    fetched.data() + i * kRowBytes, kRowBytes)) {
+                    fetched_ok[i] = 1;
+                }
+            }
+        };
+
+        if (n_threads <= 1) {
+            worker(0, nm);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(n_threads);
+            const size_t chunk = (nm + n_threads - 1) / n_threads;
+            for (size_t ti = 0; ti < n_threads; ++ti) {
+                const size_t b = ti * chunk;
+                const size_t e = std::min(nm, b + chunk);
+                if (b < e) threads.emplace_back(worker, b, e);
+            }
+            for (auto& th : threads) th.join();
+        }
+
+        // Populate hot-row cache with fetched rows (single-threaded, zero locks)
+        for (size_t i = 0; i < nm; ++i) {
+            if (fetched_ok[i]) {
+                const uint32_t r = miss_rows[i];
+                const uint32_t slot = (r * 2654435761u) & cache_mask_;
+                cache_[slot].row_id = r;
+                std::memcpy(cache_[slot].data, fetched.data() + i * kRowBytes, kRowBytes);
+            }
+        }
+        misses_.fetch_add(nm, std::memory_order_relaxed);
+    }
+
+    // 3. Dequantize all T * 16 rows directly from warm cache (with direct pread fallback on hash collision)
+    uint64_t local_hits = 0;
+    for (int t = 0; t < T; ++t) {
+        const uint32_t* rptr = all_rows.data() + static_cast<size_t>(t) * PleConsts::kNumHeads;
+        float* base_out = out_2048_x_T + static_cast<size_t>(t) * 2048u;
+        for (int h = 0; h < PleConsts::kNumHeads; ++h) {
+            const uint32_t r = rptr[h];
+            float* dst = base_out + h * PleConsts::kHeadDim;
+            if (r >= n_rows_) {
+                std::memset(dst, 0, PleConsts::kHeadDim * sizeof(float));
+                continue;
+            }
+            const uint32_t slot = (r * 2654435761u) & cache_mask_;
+            if (cache_[slot].row_id == r) {
+                dequant_iq4_nl_row(cache_[slot].data, dst, PleConsts::kHeadDim);
+                ++local_hits;
+            } else {
+                uint8_t raw[kRowBytes];
+                if (file_->pread_at(table_file_off_ + static_cast<uint64_t>(r) * kRowBytes, raw, kRowBytes)) {
+                    cache_[slot].row_id = r;
+                    std::memcpy(cache_[slot].data, raw, kRowBytes);
+                    dequant_iq4_nl_row(raw, dst, PleConsts::kHeadDim);
+                } else {
+                    std::memset(dst, 0, PleConsts::kHeadDim * sizeof(float));
+                }
+            }
+        }
+    }
+    hits_.fetch_add(local_hits, std::memory_order_relaxed);
 }
 
 // ============================================================================

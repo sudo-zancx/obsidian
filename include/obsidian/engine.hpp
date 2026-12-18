@@ -87,6 +87,13 @@ public:
     bool vision_on_gpu()  const { return vision_gpu_; }
     EngineMetrics metrics() const;
 
+    // Fast lock-guarded media cache lookup/store (checked before base64/JPEG decode!)
+    bool lookup_media_cache(uint64_t media_hash, EncodedImage& out) const;
+    void store_media_cache(uint64_t media_hash, const EncodedImage& enc);
+
+    // Pre-prefill a system prompt into Slot 0 ckpt[0] at startup so the first request is warm
+    bool warmup_system_prompt(const std::string& sys_text, int& out_tokens, double& out_ms, std::string& err);
+
     // Encode an RGB image (with LRU media cache + Metal GPU ViT acceleration)
     bool encode_image_rgb(
         const RgbImage& img,

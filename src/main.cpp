@@ -9,12 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <fstream>
 #include <thread>
 #include <vector>
 
 using namespace obsidian;
 
-static constexpr const char* kObsidianVersion = "0.10.1";
+static constexpr const char* kObsidianVersion = "0.12.0";
 
 static void print_usage() {
     std::printf(
@@ -276,6 +277,22 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "serve") {
+        if (!rc.server.sys_cache_file.empty()) {
+            std::ifstream wifs(rc.server.sys_cache_file, std::ios::binary);
+            if (wifs) {
+                std::string wsys((std::istreambuf_iterator<char>(wifs)), std::istreambuf_iterator<char>());
+                if (wsys.size() >= 64) {
+                    int wtok = 0;
+                    double wms = 0.0;
+                    std::string werr;
+                    if (engine.warmup_system_prompt(wsys, wtok, wms, werr) && wtok > 0) {
+                        std::printf("[obsidian] Auto-warmed system prompt cache (%d tokens in %.1f ms, %.1f tok/s) from %s\n",
+                                    wtok, wms, (wms > 0.0 ? (wtok * 1000.0 / wms) : 0.0), rc.server.sys_cache_file.c_str());
+                        std::fflush(stdout);
+                    }
+                }
+            }
+        }
         if (!run_http_server(engine, rc.server, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 1;

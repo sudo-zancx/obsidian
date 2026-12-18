@@ -15,6 +15,7 @@ struct ServerConfig {
     bool enable_thinking = true;
     int max_connections = 32;
     size_t max_body_bytes = 32u << 20; // 32 MiB
+    std::string sys_cache_file;
 };
 
 struct ParsedHttpHeader {

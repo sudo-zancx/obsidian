@@ -66,6 +66,7 @@ bool load_run_config_json(const std::string& path, RunConfig& cfg, std::string& 
         if (auto* v = s->get("port")) cfg.server.port = static_cast<int>(v->as_i64(cfg.server.port));
         if (auto* v = s->get("served_model")) cfg.server.served_model = v->as_str();
         if (auto* v = s->get("enable_thinking")) cfg.server.enable_thinking = v->as_bool(cfg.server.enable_thinking);
+        if (auto* v = s->get("sys_cache_file")) cfg.server.sys_cache_file = v->as_str();
     }
     return true;
 }

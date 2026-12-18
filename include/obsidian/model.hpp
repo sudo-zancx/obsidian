@@ -205,6 +205,7 @@ class PleReader {
 public:
     bool init(const BasaltFile* file, const PleConsts& consts, bool resident_ram, size_t lru_bytes, std::string& err);
     void gather_token(int32_t token, const int32_t prev[2], float* out_2048);
+    void gather_batch(const int32_t* tokens, int T, const int32_t prev[2], float* out_2048_x_T);
 
     uint64_t hits() const   { return hits_.load(std::memory_order_relaxed); }
     uint64_t misses() const { return misses_.load(std::memory_order_relaxed); }

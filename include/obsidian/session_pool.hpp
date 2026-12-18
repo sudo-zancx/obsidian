@@ -15,9 +15,10 @@ struct SessionSlot {
     std::unique_ptr<SessionHandle> handle;
     std::vector<int32_t> cached_tokens;
     std::vector<std::pair<int, uint64_t>> cached_media; // (token_pos, media_hash)
-    // Prefix checkpoints: [0] = system prompt end, [1] = last completed turn end (pre-decode)
-    std::vector<int32_t> ckpt_tokens[2];
-    std::vector<std::pair<int, uint64_t>> ckpt_media[2];
+    // Prefix checkpoints: [0] = sys end, [1] = prev turn end, [2] = last vision_end, [3] = last im_end
+    static constexpr int kMaxCkpts = 4;
+    std::vector<int32_t> ckpt_tokens[kMaxCkpts];
+    std::vector<std::pair<int, uint64_t>> ckpt_media[kMaxCkpts];
     std::string session_id;
     bool pinned = false;
     uint64_t last_used_seq = 0;
@@ -141,7 +142,7 @@ public:
                 out_prefix = s.cached_tokens.size();
                 out_ckpt = -1;
             }
-            for (int k = 0; k < 2; ++k) {
+            for (int k = 0; k < SessionSlot::kMaxCkpts; ++k) {
                 if (media_compatible(s.ckpt_media[k], s.ckpt_tokens[k].size()) && is_full_prefix(s.ckpt_tokens[k])) {
                     if (s.ckpt_tokens[k].size() > out_prefix) {
                         out_prefix = s.ckpt_tokens[k].size();
@@ -187,7 +188,7 @@ public:
                 sl.handle->reset();
                 sl.cached_tokens.clear();
                 sl.cached_media.clear();
-                for (int k = 0; k < 2; ++k) {
+                for (int k = 0; k < SessionSlot::kMaxCkpts; ++k) {
                     sl.ckpt_tokens[k].clear();
                     sl.ckpt_media[k].clear();
                 }
@@ -292,8 +293,10 @@ public:
                     dst.cached_media   = src.ckpt_media[0];
                     dst.ckpt_tokens[0] = src.ckpt_tokens[0];
                     dst.ckpt_media[0]  = src.ckpt_media[0];
-                    dst.ckpt_tokens[1].clear();
-                    dst.ckpt_media[1].clear();
+                    for (int k = 1; k < SessionSlot::kMaxCkpts; ++k) {
+                        dst.ckpt_tokens[k].clear();
+                        dst.ckpt_media[k].clear();
+                    }
                     return best_len;
                 }
             }
@@ -312,7 +315,7 @@ public:
             sl.handle->reset();
             sl.cached_tokens.clear();
             sl.cached_media.clear();
-            for (int k = 0; k < 2; ++k) {
+            for (int k = 0; k < SessionSlot::kMaxCkpts; ++k) {
                 sl.ckpt_tokens[k].clear();
                 sl.ckpt_media[k].clear();
             }
@@ -335,7 +338,7 @@ public:
             if (sl.handle) sl.handle->reset();
             sl.cached_tokens.clear();
             sl.cached_media.clear();
-            for (int k = 0; k < 2; ++k) {
+            for (int k = 0; k < SessionSlot::kMaxCkpts; ++k) {
                 sl.ckpt_tokens[k].clear();
                 sl.ckpt_media[k].clear();
             }

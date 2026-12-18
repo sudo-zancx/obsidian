@@ -28,7 +28,7 @@ inline double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-static constexpr int kMaxBatch = 512; // Batched prefill chunk (512 tokens -> ~16 tok/expert full MMA!) & verify (W <= 8)
+static constexpr int kMaxBatch = 1024; // Batched prefill chunk (1024 tokens -> zero swap, full M5 Neural Accelerator!)
 
 // Parameter structs matching the Metal shaders byte-for-byte
 struct MoeParams {
@@ -611,7 +611,8 @@ struct MetalSession : public SessionHandle {
         std::vector<id<MTLBuffer>> qsa_dead;
         id<MTLBuffer> ple_hist = nil;
     };
-    PrefixCkpt ckpt[2];
+    static constexpr int kMaxCkpts = 4;
+    PrefixCkpt ckpt[kMaxCkpts];
     id<MTLBuffer> idx_scores_b = nil;
     uint32_t idx_scores_b_stride = 0;
     id<MTLBuffer> mrope_tab = nil;
@@ -814,7 +815,7 @@ struct MetalSession : public SessionHandle {
 
     bool save_checkpoint(int ckpt_id) override {
         @autoreleasepool {
-            if (ckpt_id < 0 || ckpt_id >= 2 || !dev_ref || !queue_ref) return false;
+            if (ckpt_id < 0 || ckpt_id >= kMaxCkpts || !dev_ref || !queue_ref) return false;
             auto& ck = ckpt[ckpt_id];
             const size_t n_gdn = gdn_state.size();
             const size_t n_qsa = qsa.size();
@@ -859,7 +860,7 @@ struct MetalSession : public SessionHandle {
 
     bool restore_checkpoint(int ckpt_id, int target_pos) override {
         @autoreleasepool {
-            if (ckpt_id < 0 || ckpt_id >= 2 || !ckpt[ckpt_id].allocated || !queue_ref) return false;
+            if (ckpt_id < 0 || ckpt_id >= kMaxCkpts || !ckpt[ckpt_id].allocated || !queue_ref) return false;
             auto& ck = ckpt[ckpt_id];
             const size_t n_gdn = gdn_state.size();
             const size_t n_qsa = qsa.size();
@@ -889,7 +890,7 @@ struct MetalSession : public SessionHandle {
         @autoreleasepool {
             const auto& src = static_cast<const MetalSession&>(src_h);
             if (&src == this) return restore_checkpoint(ckpt_id, target_pos);
-            if (ckpt_id < 0 || ckpt_id >= 2 || !src.ckpt[ckpt_id].allocated || !dev_ref || !queue_ref || target_pos <= 0) {
+            if (ckpt_id < 0 || ckpt_id >= kMaxCkpts || !src.ckpt[ckpt_id].allocated || !dev_ref || !queue_ref || target_pos <= 0) {
                 return false;
             }
             const auto& sck = src.ckpt[ckpt_id];
@@ -1047,6 +1048,22 @@ public:
                 }
                 MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
                 opts.languageVersion = MTLLanguageVersion3_1;
+                has_mpp_ = false;
+                if (@available(macOS 26.0, *)) {
+                    const bool disable_mpp = (std::getenv("OBSIDIAN_NO_MPP") != nullptr && std::getenv("OBSIDIAN_NO_MPP")[0] == '1');
+                    if (!disable_mpp) {
+                        MTLCompileOptions* m4 = [[MTLCompileOptions alloc] init];
+                        m4.languageVersion = (MTLLanguageVersion)0x40000;
+                        NSError* probe_err = nil;
+                        NSString* probe_src = @"#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal; using namespace mpp::tensor_ops;\nkernel void _mpp_probe(device half* a [[buffer(0)]]) { (void)a; }\n";
+                        id<MTLLibrary> probe_lib = [dev_ newLibraryWithSource:probe_src options:m4 error:&probe_err];
+                        if (probe_lib) {
+                            opts.languageVersion = (MTLLanguageVersion)0x40000;
+                            opts.preprocessorMacros = @{ @"OBSIDIAN_HAS_MPP": @1 };
+                            has_mpp_ = true;
+                        }
+                    }
+                }
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
                 if (@available(macOS 15.0, *)) {
                     opts.mathMode = MTLMathModeFast;
@@ -1146,6 +1163,7 @@ public:
             if (!make_pso("qsa_indexer_score_batched",       pso_idx_score_b_))  return false;
             if (!make_pso("qsa_indexer_select_topk_batched", pso_idx_select_b_)) return false;
             if (!make_pso("qsa_prefill_attn_gqa",            pso_qsa_attn_b_))   return false;
+            if (!make_pso("qsa_prefill_attn_gqa_mma",        pso_qsa_attn_b_mma_)) return false;
             if (!make_pso("router_softmax_topk8",     pso_router_))       return false;
             if (!make_pso("swiglu_inplace",           pso_swiglu_))       return false;
             if (!make_pso("shared_expert_scalar_gate",pso_shexp_gate_))   return false;
@@ -1154,6 +1172,12 @@ public:
 
             // Batched simdgroup_matrix prefill & speculative verify PSOs
             if (!make_pso("gemm_i8_batched",              pso_gemm_i8_b_))    return false;
+            if (has_mpp_) {
+                if (!make_pso("f32_to_f16_pad",               pso_f32_to_f16_))       return false;
+                if (!make_pso("gemm_i8_direct_mpp",           pso_gemm_i8_direct_mpp_)) return false;
+                buf_x_f16_ = alloc_shared(dev_, uint64_t(kMaxBatch) * 8192ull * 2ull, "shared_x_f16");
+                if (!buf_x_f16_) { err = "failed to allocate shared x_f16 buffer"; return false; }
+            }
             if (!make_pso("gemm_fp8_batched",             pso_gemm_fp8_b_))   return false;
             if (!make_pso("gemm_bf16_batched",            pso_gemm_bf16_b_))  return false;
             if (!make_pso("gemm_i8_t8",                   pso_gemm_i8_t8_))   return false;
@@ -1168,6 +1192,8 @@ public:
             if (!make_pso("hc_rms_norm_batched",          pso_hc_norm_b_))    return false;
             if (!make_pso("hc_pre_gated_mix_batched",     pso_hc_mix_b_))     return false;
             if (!make_pso("hc_gr_write_batched",          pso_hc_write_b_))   return false;
+            if (!make_pso("hc_gr_write_norm_batched",     pso_hc_write_norm_b_)) return false;
+            if (!make_pso("gemm_bf16_narrow_batched",     pso_gemm_bf16_narrow_)) return false;
             if (!make_pso("router_softmax_topk8_batched", pso_router_b_))     return false;
             if (!make_pso("swiglu_batched",               pso_swiglu_b_))     return false;
             if (!make_pso("shared_expert_gate_batched",   pso_shexp_gate_b_)) return false;
@@ -1274,14 +1300,17 @@ public:
                 if (!q.ensure_capacity(pos0 + T)) { err = "elastic KV growth OOM or context exceeded"; return false; }
             }
 
-            // Copy token IDs & host-side PLE gather for all T tokens into Unified Memory
+            // Copy token IDs & parallel multi-threaded NVMe PLE gather for all T tokens into Unified Memory
             std::memcpy(s.tok_ids_b.contents, tokens, static_cast<size_t>(T) * sizeof(int32_t));
             int32_t ple_win[2] = {s.ple_prev[0], s.ple_prev[1]};
             float* ple_dst = static_cast<float*>(s.ple_emb.contents);
-            for (int t = 0; t < T; ++t) {
-                model_->ple_reader().gather_token(tokens[t], ple_win, ple_dst + static_cast<size_t>(t) * H);
+            model_->ple_reader().gather_batch(tokens, T, ple_win, ple_dst);
+            if (T >= 2) {
+                ple_win[0] = tokens[T - 2];
+                ple_win[1] = tokens[T - 1];
+            } else if (T == 1) {
                 ple_win[0] = ple_win[1];
-                ple_win[1] = tokens[t];
+                ple_win[1] = tokens[0];
             }
 
             const bool prof = (std::getenv("OBSIDIAN_PROFILE") != nullptr && std::getenv("OBSIDIAN_PROFILE")[0] == '1');
@@ -1336,13 +1365,28 @@ public:
                     } else {
                         dispatch(pso_gemv_i8_m_, MTLSizeMake((w.n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
                     }
+                } else if (has_mpp_ && (w.n_out % 128 == 0) && (w.n_in % 4 == 0) && (uint64_t(((rows_t + 63) / 64) * 64) * uint64_t(w.n_in) * 2ull <= buf_x_f16_.length)) {
+                    const uint32_t t_pad = uint32_t(((rows_t + 63) / 64) * 64);
+                    struct F32ToF16Params { uint32_t T, T_pad, K; } cp{uint32_t(rows_t), t_pad, uint32_t(w.n_in)};
+                    [enc setBuffer:x          offset:x_off atIndex:0];
+                    [enc setBuffer:buf_x_f16_ offset:0     atIndex:1];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                    const uint32_t total4 = t_pad * (uint32_t(w.n_in) >> 2);
+                    dispatch(pso_f32_to_f16_, MTLSizeMake((total4 + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+
+                    BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.n_in), uint32_t(w.n_out), 1.0f, 0u};
+                    [enc setBuffer:sec        offset:0 atIndex:0];
+                    [enc setBuffer:buf_x_f16_ offset:0 atIndex:1];
+                    [enc setBuffer:y          offset:y_off atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                    dispatch(pso_gemm_i8_direct_mpp_, MTLSizeMake(uint32_t(w.n_out) / 128u, t_pad / 64u, 1), MTLSizeMake(128, 1, 1));
                 } else {
                     BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.n_in), uint32_t(w.n_out), 1.0f, 0u};
                     [enc setBuffer:sec offset:0 atIndex:0];
                     [enc setBuffer:x   offset:x_off atIndex:1];
                     [enc setBuffer:y   offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_i8_b_, MTLSizeMake((w.n_out + 31) / 32, (rows_t + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+                    dispatch(pso_gemm_i8_b_, MTLSizeMake((w.n_out + 63) / 64, (rows_t + 63) / 64, 1), MTLSizeMake(has_mpp_ ? 128 : 256, 1, 1));
                 }
             };
 
@@ -1353,7 +1397,11 @@ public:
                     [enc setBuffer:x          offset:x_off atIndex:1];
                     [enc setBuffer:y          offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemv_bf16_w_, MTLSizeMake(n_out, rows_t, 1), MTLSizeMake(256, 1, 1));
+                    if (rows_t >= 8) {
+                        dispatch(pso_gemm_bf16_narrow_, MTLSizeMake((n_out + 3u) / 4u, (uint32_t(rows_t) + 3u) / 4u, 1), MTLSizeMake(256, 1, 1));
+                    } else {
+                        dispatch(pso_gemv_bf16_w_, MTLSizeMake(n_out, rows_t, 1), MTLSizeMake(256, 1, 1));
+                    }
                 } else if (rows_t == 1) {
                     GemvParams p{w_off, 0, n_in, n_out};
                     [enc setBuffer:buf_dense_ offset:0 atIndex:0];
@@ -1374,7 +1422,7 @@ public:
                     [enc setBuffer:x          offset:x_off atIndex:1];
                     [enc setBuffer:y          offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_bf16_b_, MTLSizeMake((n_out + 31) / 32, (rows_t + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+                    dispatch(pso_gemm_bf16_b_, has_mpp_ ? MTLSizeMake((n_out + 63) / 64, (rows_t + 63) / 64, 1) : MTLSizeMake((n_out + 31) / 32, (rows_t + 31) / 32, 1), MTLSizeMake(128, 1, 1));
                 }
             };
 
@@ -1410,7 +1458,7 @@ public:
                     [enc setBuffer:x           offset:0 atIndex:1];
                     [enc setBuffer:y           offset:0 atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_fp8_b_, MTLSizeMake((w.rows + 31) / 32, (rows_t + 31) / 32, 1), MTLSizeMake(128, 1, 1));
+                    dispatch(pso_gemm_fp8_b_, MTLSizeMake((w.rows + 63) / 64, (rows_t + 63) / 64, 1), MTLSizeMake(has_mpp_ ? 128 : 256, 1, 1));
                 }
             };
 
@@ -1458,11 +1506,14 @@ public:
                 }
 
                 BatchedHcParams hp{wn.section_off, uint32_t(T), H, HC, cfg.rms_eps};
-                [enc setBuffer:s.R        offset:0 atIndex:0];
-                [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                [enc setBuffer:s.xn       offset:0 atIndex:2];
-                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                dispatch(pso_hc_norm_b_, MTLSizeMake(HC, T, 1), MTLSizeMake(256, 1, 1));
+                if (!xn_ready) {
+                    [enc setBuffer:s.R        offset:0 atIndex:0];
+                    [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                    [enc setBuffer:s.xn       offset:0 atIndex:2];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                    dispatch(pso_hc_norm_b_, MTLSizeMake(HC, T, 1), MTLSizeMake(256, 1, 1));
+                }
+                xn_ready = false;
 
                 enc_gemm_fp8(wd, s.xn, s.hc_lo, 1.0f / float(HC), 1u, T);
                 enc_gemm_fp8(wu, s.hc_lo, s.hc_gate, 1.0f, 0u, T);
@@ -1471,7 +1522,7 @@ public:
                 [enc setBuffer:s.hc_gate offset:0 atIndex:1];
                 [enc setBuffer:s.mixed   offset:0 atIndex:2];
                 [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                dispatch(pso_hc_mix_b_, MTLSizeMake(H / 256, T, 1), MTLSizeMake(256, 1, 1));
+                dispatch(pso_hc_mix_b_, MTLSizeMake(((H >> 2) + 255) / 256, T, 1), MTLSizeMake(256, 1, 1));
 
                 if (wi != nullptr) {
                     enc_gemm_bf16(wi->section_off, HCD, HC, s.xn, 0, s.inject, 0, T);
@@ -1500,13 +1551,25 @@ public:
                         xn_ready = false;
                     }
                 } else {
-                    BatchedHcParams hp{0, uint32_t(T), H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.R         offset:0 atIndex:0];
-                    [enc setBuffer:s.block_out offset:0 atIndex:1];
-                    [enc setBuffer:s.inject    offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_write_b_, MTLSizeMake(HCD / 256, T, 1), MTLSizeMake(256, 1, 1));
-                    xn_ready = false;
+                    if (next_norm != nullptr) {
+                        BatchedHcParams hp{next_norm->section_off, uint32_t(T), H, HC, cfg.rms_eps};
+                        [enc setBuffer:s.R         offset:0 atIndex:0];
+                        [enc setBuffer:s.block_out offset:0 atIndex:1];
+                        [enc setBuffer:s.inject    offset:0 atIndex:2];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:3];
+                        [enc setBuffer:s.xn        offset:0 atIndex:4];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+                        dispatch(pso_hc_write_norm_b_, MTLSizeMake(HC, T, 1), MTLSizeMake(256, 1, 1));
+                        xn_ready = true;
+                    } else {
+                        BatchedHcParams hp{0, uint32_t(T), H, HC, cfg.rms_eps};
+                        [enc setBuffer:s.R         offset:0 atIndex:0];
+                        [enc setBuffer:s.block_out offset:0 atIndex:1];
+                        [enc setBuffer:s.inject    offset:0 atIndex:2];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                        dispatch(pso_hc_write_b_, MTLSizeMake(HCD / 256, T, 1), MTLSizeMake(256, 1, 1));
+                        xn_ready = false;
+                    }
                 }
             };
 
@@ -1971,7 +2034,11 @@ public:
                         [enc setBuffer:s.sel_ids  offset:0 atIndex:4];
                         [enc setBuffer:s.attn_out offset:0 atIndex:5];
                         [enc setBytes:&bap length:sizeof(bap) atIndex:6];
-                        dispatch(pso_qsa_attn_b_, MTLSizeMake(cfg.n_heads, T, 1), MTLSizeMake(256, 1, 1));
+                        if (cfg.n_kv_heads > 0 && (cfg.n_heads / cfg.n_kv_heads) == 8 && cfg.head_dim == 256) {
+                            dispatch(pso_qsa_attn_b_mma_, MTLSizeMake(cfg.n_kv_heads, T, 1), MTLSizeMake(128, 1, 1));
+                        } else {
+                            dispatch(pso_qsa_attn_b_, MTLSizeMake(cfg.n_heads, T, 1), MTLSizeMake(256, 1, 1));
+                        }
                     }
 
                     prof_flush(t_qsa_attn);
@@ -2128,7 +2195,7 @@ public:
                     [enc setBuffer:s.exp_parts_b     offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
                     if (T >= 64) {
-                        dispatch(pso_moe_grp_down_hw_, MTLSizeMake((H + 31) / 32, max_active, 1), MTLSizeMake(128, 1, 1));
+                        dispatch(pso_moe_grp_down_hw_, MTLSizeMake(has_mpp_ ? ((H + 63) / 64) : ((H + 31) / 32), max_active, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         dispatch(pso_moe_grp_down_, MTLSizeMake(H / 4, max_active, 1), MTLSizeMake(128, 1, 1));
                     }
@@ -2138,7 +2205,7 @@ public:
                     [enc setBuffer:s.shexp_out   offset:0 atIndex:2];
                     [enc setBuffer:s.block_out   offset:0 atIndex:3];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:4];
-                    dispatch(pso_moe_combine_, MTLSizeMake(H / 256, T, 1), MTLSizeMake(256, 1, 1));
+                    dispatch(pso_moe_combine_, MTLSizeMake(((H >> 2) + 255) / 256, T, 1), MTLSizeMake(256, 1, 1));
                 }
                 prof_flush(t_moe);
 
@@ -2988,7 +3055,7 @@ public:
                 [enc setBuffer:X           offset:0 atIndex:1];
                 [enc setBuffer:Y           offset:0 atIndex:2];
                 [enc setBytes:&p length:sizeof(p) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:(has_mpp_ ? MTLSizeMake((N + 63u) / 64u, (T + 63u) / 64u, 1) : MTLSizeMake((N + 31u) / 32u, (T + 63u) / 64u, 1)) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             };
 
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
@@ -3082,6 +3149,7 @@ private:
     id<MTLDevice> dev_ = nil;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLLibrary> lib_ = nil;
+    bool has_mpp_ = false;
     std::vector<id<MTLLibrary>> libs_;
 
     // Weight MTLBuffers (zero-copy over mmap)
@@ -3145,6 +3213,9 @@ private:
 
     // Batched simdgroup_matrix prefill & speculative verify PSOs
     id<MTLComputePipelineState> pso_gemm_i8_b_ = nil;
+    id<MTLComputePipelineState> pso_f32_to_f16_ = nil;
+    id<MTLComputePipelineState> pso_gemm_i8_direct_mpp_ = nil;
+    id<MTLBuffer> buf_x_f16_ = nil;
     id<MTLComputePipelineState> pso_gemm_fp8_b_ = nil;
     id<MTLComputePipelineState> pso_gemm_bf16_b_ = nil;
     id<MTLComputePipelineState> pso_gemm_i8_t8_ = nil;
@@ -3167,6 +3238,9 @@ private:
     id<MTLComputePipelineState> pso_hc_norm_b_ = nil;
     id<MTLComputePipelineState> pso_hc_mix_b_ = nil;
     id<MTLComputePipelineState> pso_hc_write_b_ = nil;
+    id<MTLComputePipelineState> pso_hc_write_norm_b_ = nil;
+    id<MTLComputePipelineState> pso_gemm_bf16_narrow_ = nil;
+    id<MTLComputePipelineState> pso_qsa_attn_b_mma_ = nil;
     id<MTLComputePipelineState> pso_router_b_ = nil;
     id<MTLComputePipelineState> pso_swiglu_b_ = nil;
     id<MTLComputePipelineState> pso_shexp_gate_b_ = nil;

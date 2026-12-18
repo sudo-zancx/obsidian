@@ -1,4 +1,5 @@
 #include "common.metal"
+#include <metal_simdgroup_matrix>
 
 // ============================================================================
 // QSA (Query-Sparse Attention) + FWHT-256 NVFP4 / INT8 / FP16 KV Cache Kernels
@@ -1189,4 +1190,245 @@ kernel void qsa_prefill_attn_gqa(
 
     const float raw_g = q_full_b[qf_off + 256u + tid];
     attn_out[q_off + tid] = out_tg[tid] * sigmoid_f32(raw_g);
+}
+
+
+// ============================================================================
+// Hardware simdgroup_matrix GQA-8 FlashAttention Prefill Kernel (v0.12.0)
+// Shares 1 KV load + dequant across all 8 GQA query heads (8x lower DRAM traffic!)
+// Tiles BK=32 KV cells per step -> 1 NVFP4 block (64 dims) per thread, 0 inner-loop barriers!
+// Dispatch: grid = (n_kv_heads=2, T, 1), threadgroup = (128, 1, 1)
+// ============================================================================
+inline void qsa_unpack_kv32(
+    device const uchar*        pool,
+    uint                       kv_fmt,
+    uint                       n_kv_heads,
+    uint                       kvh,
+    threadgroup const int32_t* cells,
+    uint                       tid,
+    threadgroup half*          KV_s) // [32 * 264]
+{
+    constexpr uint KV_STRIDE = 264u;
+    const uint r = tid >> 2; // 0..31 (row in block)
+    const uint b = tid & 3u; // 0..3  (64-dim block in 0..255)
+    const int32_t raw_cell = cells[r];
+    threadgroup half* dst = KV_s + r * KV_STRIDE + b * 64u;
+
+    if (raw_cell < 0) {
+        #pragma unroll
+        for (uint j = 0u; j < 64u; ++j) dst[j] = 0.0h;
+        return;
+    }
+
+    const uint64_t row = uint64_t(uint(raw_cell)) * n_kv_heads + kvh;
+    if (kv_fmt == 0u) {
+        device const half4* src4 = (device const half4*)((device const half*)pool + row * 256u + b * 64u);
+        #pragma unroll
+        for (uint j = 0u; j < 16u; ++j) {
+            const half4 v = src4[j];
+            dst[j * 4u + 0u] = v.x;
+            dst[j * 4u + 1u] = v.y;
+            dst[j * 4u + 2u] = v.z;
+            dst[j * 4u + 3u] = v.w;
+        }
+    } else {
+        device const BlockNvfp4* blk = (device const BlockNvfp4*)(pool + row * 144u + b * 36u);
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const half d = kUe4M3HalfLut[blk->d[sub] & 0x7Fu];
+            device const uint32_t* q32 = (device const uint32_t*)(blk->qs + sub * 8u);
+            const uint32_t q0 = q32[0];
+            const uint32_t q1 = q32[1];
+            const uint base = sub * 16u;
+            dst[base +  0u] = kValuesFp4H[(q0 >>  0) & 0xFu] * d;
+            dst[base +  1u] = kValuesFp4H[(q0 >>  8) & 0xFu] * d;
+            dst[base +  2u] = kValuesFp4H[(q0 >> 16) & 0xFu] * d;
+            dst[base +  3u] = kValuesFp4H[(q0 >> 24) & 0xFu] * d;
+            dst[base +  4u] = kValuesFp4H[(q1 >>  0) & 0xFu] * d;
+            dst[base +  5u] = kValuesFp4H[(q1 >>  8) & 0xFu] * d;
+            dst[base +  6u] = kValuesFp4H[(q1 >> 16) & 0xFu] * d;
+            dst[base +  7u] = kValuesFp4H[(q1 >> 24) & 0xFu] * d;
+            dst[base +  8u] = kValuesFp4H[(q0 >>  4) & 0xFu] * d;
+            dst[base +  9u] = kValuesFp4H[(q0 >> 12) & 0xFu] * d;
+            dst[base + 10u] = kValuesFp4H[(q0 >> 20) & 0xFu] * d;
+            dst[base + 11u] = kValuesFp4H[(q0 >> 28) & 0xFu] * d;
+            dst[base + 12u] = kValuesFp4H[(q1 >>  4) & 0xFu] * d;
+            dst[base + 13u] = kValuesFp4H[(q1 >> 12) & 0xFu] * d;
+            dst[base + 14u] = kValuesFp4H[(q1 >> 20) & 0xFu] * d;
+            dst[base + 15u] = kValuesFp4H[(q1 >> 28) & 0xFu] * d;
+        }
+    }
+}
+
+kernel void qsa_prefill_attn_gqa_mma(
+    device const float*            q_cur_b   [[buffer(0)]], // [T, 16 * 256]
+    device const float*            q_full_b  [[buffer(1)]], // [T, 16 * 512]
+    device const uchar*            k_pool    [[buffer(2)]],
+    device const uchar*            v_pool    [[buffer(3)]],
+    device const int32_t*          sel_ids_b [[buffer(4)]], // [T, top_k]
+    device float*                  attn_out  [[buffer(5)]], // [T, 16 * 256]
+    constant BatchedQsaAttnParams& p         [[buffer(6)]],
+    uint2                          tgid      [[threadgroup_position_in_grid]],
+    uint                           tid       [[thread_index_in_threadgroup]],
+    uint                           lane      [[thread_index_in_simdgroup]],
+    uint                           sg        [[simdgroup_index_in_threadgroup]])
+{
+    constexpr uint KV_STRIDE = 264u;
+    threadgroup half    KV_s[32 * KV_STRIDE]; // 16,896 B (shared K then V tile)
+    threadgroup half    Q_s[8 * KV_STRIDE];   //  4,224 B (8 GQA heads x 256)
+    threadgroup float   O_s[8 * 256];         //  8,192 B (exact F32 output accumulators)
+    threadgroup float   S_s[8 * 32];          //  1,024 B (8 heads x 32 keys scores)
+    threadgroup half    P_s[8 * 32];          //    512 B (8 heads x 32 keys softmax probs)
+    threadgroup int32_t cells[32];            //    128 B
+    threadgroup float   m_tg[8];              //     32 B
+    threadgroup float   l_tg[8];              //     32 B
+    threadgroup float   alpha_tg[8];          //     32 B
+
+    const uint kvh = tgid.x;
+    const uint t   = tgid.y;
+    if (kvh >= p.n_kv_heads || t >= p.T) return;
+
+    const uint h_base = kvh * 8u;
+
+    // 1. Load & FWHT-256 all 8 GQA query heads for (kvh, t) using O_s[0..255] as scratch
+    for (uint g = 0u; g < 8u; ++g) {
+        const uint64_t q_off = uint64_t(t) * (p.n_heads * 256u) + (h_base + g) * 256u;
+        O_s[tid]        = q_cur_b[q_off + tid];
+        O_s[tid + 128u] = q_cur_b[q_off + tid + 128u];
+        if (p.kv_fmt == 2u) {
+            tg_fwht256_128(O_s, tid);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        Q_s[g * KV_STRIDE + tid]        = half(O_s[tid]);
+        Q_s[g * KV_STRIDE + tid + 128u] = half(O_s[tid + 128u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Zero O_s[8 * 256] and initialize online softmax state
+    #pragma unroll
+    for (uint g = 0u; g < 8u; ++g) {
+        O_s[g * 256u + tid]        = 0.0f;
+        O_s[g * 256u + tid + 128u] = 0.0f;
+    }
+    if (tid < 8u) {
+        m_tg[tid] = -1e30f;
+        l_tg[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int  n_kv    = p.pos0 + int(t) + 1;
+    const bool use_ids = (n_kv > int(p.top_k));
+    const uint n_sel   = use_ids ? p.top_k : uint(n_kv);
+    device const int32_t* sel_ids = sel_ids_b + uint64_t(t) * uint64_t(p.top_k);
+
+    // 2. Main FlashAttention loop in BK=32 blocks
+    for (uint i0 = 0u; i0 < n_sel; i0 += 32u) {
+        const uint blk_len = min(32u, n_sel - i0);
+        if (tid < 32u) {
+            cells[tid] = (tid < blk_len) ? (use_ids ? sel_ids[i0 + tid] : int32_t(i0 + tid)) : -1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2A. Cooperative K load + dequant into KV_s[32][264]
+        qsa_unpack_kv32(k_pool, p.kv_fmt, p.n_kv_heads, kvh, cells, tid, KV_s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2B. Hardware MMA: S[8x32] = Q[8x256] * K^T[256x32] (each sg owns 1 8x8 tile)
+        simdgroup_float8x8 s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const uint sg_k0 = sg * 8u;
+        #pragma unroll
+        for (uint kk = 0u; kk < 256u; kk += 8u) {
+            simdgroup_half8x8 q_f, k_f;
+            simdgroup_load(q_f, &Q_s[kk], KV_STRIDE);
+            simdgroup_load(k_f, &KV_s[sg_k0 * KV_STRIDE + kk], KV_STRIDE, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s_acc, q_f, k_f, s_acc);
+        }
+        simdgroup_store(s_acc, &S_s[sg_k0], 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2C. Online Softmax across all 8 heads (4 simdgroups x 2 heads each, 32 lanes = 32 keys)
+        const bool valid_k = (cells[lane] >= 0);
+        #pragma unroll
+        for (uint gh = 0u; gh < 2u; ++gh) {
+            const uint h = sg * 2u + gh;
+            const float sc = valid_k ? (S_s[h * 32u + lane] * p.scale) : -1e30f;
+            const float m_blk = simd_max(sc);
+            const float m_old = m_tg[h];
+            const float l_old = l_tg[h];
+            const bool  has_old = (l_old > 0.0f);
+            const float m_new = has_old ? max(m_old, m_blk) : m_blk;
+            const float alpha = has_old ? exp(m_old - m_new) : 0.0f;
+            const float pv    = (valid_k && m_new > -1e29f) ? exp(sc - m_new) : 0.0f;
+            const float l_blk = simd_sum(pv);
+            P_s[h * 32u + lane] = half(pv);
+            if (lane == 0u) {
+                alpha_tg[h] = alpha;
+                m_tg[h]     = m_new;
+                l_tg[h]     = fma(l_old, alpha, l_blk);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2D. Rescale O_s in-place + cooperative V load into KV_s[32][264]
+        #pragma unroll
+        for (uint g = 0u; g < 8u; ++g) {
+            const float a = alpha_tg[g];
+            if (a != 1.0f) {
+                O_s[g * 256u + tid]        *= a;
+                O_s[g * 256u + tid + 128u] *= a;
+            }
+        }
+        qsa_unpack_kv32(v_pool, p.kv_fmt, p.n_kv_heads, kvh, cells, tid, KV_s);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2E. Hardware MMA: O[8x256] += P[8x32] * V[32x256] (each sg owns 64 cols = two 4-tile passes)
+        #pragma unroll
+        for (uint c4 = 0u; c4 < 2u; ++c4) {
+            const uint col0 = sg * 64u + c4 * 32u;
+            simdgroup_float8x8 o_acc[4];
+            simdgroup_load(o_acc[0], &O_s[col0 +  0u], 256);
+            simdgroup_load(o_acc[1], &O_s[col0 +  8u], 256);
+            simdgroup_load(o_acc[2], &O_s[col0 + 16u], 256);
+            simdgroup_load(o_acc[3], &O_s[col0 + 24u], 256);
+
+            #pragma unroll
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_half8x8 p_f, v0, v1, v2, v3;
+                simdgroup_load(p_f, &P_s[kk], 32);
+                simdgroup_load(v0, &KV_s[kk * KV_STRIDE + col0 +  0u], KV_STRIDE);
+                simdgroup_load(v1, &KV_s[kk * KV_STRIDE + col0 +  8u], KV_STRIDE);
+                simdgroup_load(v2, &KV_s[kk * KV_STRIDE + col0 + 16u], KV_STRIDE);
+                simdgroup_load(v3, &KV_s[kk * KV_STRIDE + col0 + 24u], KV_STRIDE);
+                simdgroup_multiply_accumulate(o_acc[0], p_f, v0, o_acc[0]);
+                simdgroup_multiply_accumulate(o_acc[1], p_f, v1, o_acc[1]);
+                simdgroup_multiply_accumulate(o_acc[2], p_f, v2, o_acc[2]);
+                simdgroup_multiply_accumulate(o_acc[3], p_f, v3, o_acc[3]);
+            }
+
+            simdgroup_store(o_acc[0], &O_s[col0 +  0u], 256);
+            simdgroup_store(o_acc[1], &O_s[col0 +  8u], 256);
+            simdgroup_store(o_acc[2], &O_s[col0 + 16u], 256);
+            simdgroup_store(o_acc[3], &O_s[col0 + 24u], 256);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3. Normalize, Inverse FWHT-256, Q-Gate, and Store
+    for (uint g = 0u; g < 8u; ++g) {
+        const float inv_l = (l_tg[g] > 0.0f) ? (1.0f / l_tg[g]) : 0.0f;
+        threadgroup float* og = &O_s[g * 256u];
+        og[tid]        *= inv_l;
+        og[tid + 128u] *= inv_l;
+        if (p.kv_fmt == 2u) {
+            tg_fwht256_128(og, tid);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const uint head = h_base + g;
+        const uint64_t q_off  = uint64_t(t) * (p.n_heads * 256u) + head * 256u;
+        const uint64_t qf_off = uint64_t(t) * (p.n_heads * 512u) + head * 512u;
+        attn_out[q_off + tid]        = og[tid]        * sigmoid_f32(q_full_b[qf_off + 256u + tid]);
+        attn_out[q_off + tid + 128u] = og[tid + 128u] * sigmoid_f32(q_full_b[qf_off + 256u + tid + 128u]);
+    }
 }

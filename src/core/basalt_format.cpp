@@ -482,6 +482,47 @@ const BasaltSection* BasaltFile::find_section(const std::string& name) const {
     return &sections_[it->second];
 }
 
+bool BasaltFile::pread_at(uint64_t file_offset, void* dst, uint64_t bytes) const {
+    if (file_offset > file_size_ || bytes > file_size_ - file_offset) return false;
+    if (bytes == 0) return true;
+#ifdef _WIN32
+    if (mmap_base_) {
+        std::memcpy(dst, mmap_base_ + file_offset, static_cast<size_t>(bytes));
+        return true;
+    }
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < bytes) {
+        OVERLAPPED ov{};
+        const uint64_t pos = file_offset + done;
+        ov.Offset     = static_cast<DWORD>(pos & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<uint64_t>(bytes - done, 64ull << 20));
+        if (!ReadFile(static_cast<HANDLE>(win_handle_), out + done, want, &got, &ov) || got == 0) return false;
+        done += got;
+    }
+    return true;
+#else
+    if (fd_ < 0) {
+        if (mmap_base_) {
+            std::memcpy(dst, mmap_base_ + file_offset, static_cast<size_t>(bytes));
+            return true;
+        }
+        return false;
+    }
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint64_t done = 0;
+    while (done < bytes) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(bytes - done, 64ull << 20));
+        ssize_t got = ::pread(fd_, out + done, want, static_cast<off_t>(file_offset + done));
+        if (got <= 0) return false;
+        done += static_cast<uint64_t>(got);
+    }
+    return true;
+#endif
+}
+
 bool BasaltFile::read_at(uint64_t file_offset, void* dst, uint64_t bytes, std::string& err) const {
     if (file_offset > file_size_ || bytes > file_size_ - file_offset) {
         err = "read_at out of range";
