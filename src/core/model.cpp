@@ -103,7 +103,7 @@ MemoryPlan plan_memory_for_apple_silicon(const ModelConfig& cfg, MemProfile req,
         p.ple_lru_bytes       = 128ull << 20;
         p.kv_format           = KvFormat::NVFP4;
         p.max_ctx             = (requested_ctx > 0) ? std::min(requested_ctx, cfg.max_ctx_train) : 524288;
-        p.kv_initial_cells    = std::min(p.max_ctx, 32768);
+        p.kv_initial_cells    = std::min(p.max_ctx, 16384);
     } else if (p.profile == MemProfile::M5_48GB) {
         // 48 GB M5 Max (40-core GPU, 614 GB/s):
         // Wired GPU budget ~38-40 GiB (42 GiB with sysctl).

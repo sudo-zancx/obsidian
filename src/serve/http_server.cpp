@@ -26,6 +26,7 @@ inline void close_sock(sock_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -108,6 +109,8 @@ void on_signal(int) {
 }
 
 void set_socket_timeouts(sock_t fd, int rcv_sec, int snd_sec) {
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 #ifdef _WIN32
     DWORD rcv_ms = static_cast<DWORD>(rcv_sec) * 1000u;
     DWORD snd_ms = static_cast<DWORD>(snd_sec) * 1000u;
@@ -122,6 +125,32 @@ void set_socket_timeouts(sock_t fd, int rcv_sec, int snd_sec) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+#endif
+}
+
+bool peer_socket_closed(sock_t fd) {
+#ifdef _WIN32
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    timeval tv{0, 0};
+    int r = select(0, &rfds, nullptr, nullptr, &tv);
+    if (r > 0) {
+        char b = 0;
+        int n = recv(fd, &b, 1, MSG_PEEK);
+        if (n == 0) return true;
+        if (n < 0) {
+            int e = WSAGetLastError();
+            if (e != WSAEWOULDBLOCK && e != WSAEINTR) return true;
+        }
+    }
+    return false;
+#else
+    char peek_b = 0;
+    ssize_t pr = ::recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (pr == 0) return true;
+    if (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    return false;
 #endif
 }
 
@@ -472,7 +501,8 @@ bool append_content_pieces(
     ObsidianEngine& engine,
     std::vector<PromptPiece>& out_pieces,
     double& total_media_ms,
-    std::string& err)
+    std::string& err,
+    const std::atomic<bool>* cancel_flag = nullptr)
 {
     auto push_text = [&](const std::string& t) {
         if (t.empty()) return;
@@ -528,7 +558,7 @@ bool append_content_pieces(
             if (!decode_image_memory(raw.data(), raw.size(), rgb, err)) return false;
             EncodedImage enc;
             double mms = 0.0;
-            if (!engine.encode_image_rgb(rgb, mhash, enc, mms, err, max_pixels)) return false;
+            if (!engine.encode_image_rgb(rgb, mhash, enc, mms, err, max_pixels, cancel_flag)) return false;
             total_media_ms += mms;
             PromptPiece pp;
             pp.is_image = true;
@@ -560,7 +590,7 @@ bool append_content_pieces(
                 const uint64_t fhash = fnv1a_64(fr.rgb.data(), fr.rgb.size()) ^ (static_cast<uint64_t>(per_frame_max_pixels) << 32);
                 EncodedImage enc;
                 double mms = 0.0;
-                if (!engine.encode_image_rgb(fr, fhash, enc, mms, err, per_frame_max_pixels)) return false;
+                if (!engine.encode_image_rgb(fr, fhash, enc, mms, err, per_frame_max_pixels, cancel_flag)) return false;
                 total_media_ms += mms;
                 PromptPiece pp;
                 pp.is_image = true;
@@ -718,7 +748,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
 
     if (path == "/health" || path == "/status") {
         const auto m = engine.metrics();
-        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.9.0\",\"backend\":\""
+        const std::string j = "{\"status\":\"ok\",\"ready\":true,\"engine\":\"obsidian\",\"version\":\"0.10.0\",\"backend\":\""
             + json_escape(engine.backend().name()) + "\",\"dflash2\":" + (engine.dflash2_active() ? "true" : "false")
             + ",\"dflash2_gpu\":" + (engine.dflash2_on_gpu() ? "true" : "false")
             + ",\"vision\":" + (engine.vision_active() ? "true" : "false")
@@ -753,7 +783,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const uint64_t pm = engine.model().ple_reader().misses();
         const double phr = (ph + pm) > 0 ? (static_cast<double>(ph) / static_cast<double>(ph + pm)) : 0.0;
         std::ostringstream o;
-        o << "{\"engine\":\"obsidian\",\"version\":\"0.9.0\",\"backend\":\"" << json_escape(engine.backend().name())
+        o << "{\"engine\":\"obsidian\",\"version\":\"0.10.0\",\"backend\":\"" << json_escape(engine.backend().name())
           << "\",\"dflash2\":" << (engine.dflash2_active() ? "true" : "false")
           << ",\"dflash2_gpu\":" << (engine.dflash2_on_gpu() ? "true" : "false")
           << ",\"vision\":" << (engine.vision_active() ? "true" : "false")
@@ -825,6 +855,49 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         const bool has_tools = (req.get("tools") && req.get("tools")->is_array() && !req.get("tools")->as_array().empty());
         std::string sys = req.get("system") ? flatten_content(*req.get("system")) : "";
 
+        // 20 ms peer-close detector across image encoding, prefill, and decode so cancelled partials free slots immediately
+        std::atomic<bool> req_active{true};
+        std::atomic<bool> prefill_hb_enabled{false};
+        std::atomic<bool> client_disconnected{false};
+        std::mutex sock_mu;
+        auto safe_send = [&](const std::string& s) -> bool {
+            std::lock_guard<std::mutex> slk(sock_mu);
+            return send_str(cli, s);
+        };
+        std::thread disconnect_watcher([&]() {
+            int hb_ticks = 0;
+            while (req_active.load(std::memory_order_relaxed) &&
+                   !g_shutdown_requested.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (!req_active.load(std::memory_order_relaxed)) break;
+                if (peer_socket_closed(cli)) {
+                    client_disconnected.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (prefill_hb_enabled.load(std::memory_order_relaxed)) {
+                    if (++hb_ticks >= 100) { // every 2.0s during long prefills
+                        hb_ticks = 0;
+                        if (!safe_send(": keepalive\n\n")) {
+                            client_disconnected.store(true, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                } else {
+                    hb_ticks = 0;
+                }
+            }
+        });
+        struct WatcherGuard {
+            std::atomic<bool>& active;
+            std::atomic<bool>& hb;
+            std::thread& th;
+            ~WatcherGuard() {
+                hb.store(false, std::memory_order_relaxed);
+                active.store(false, std::memory_order_relaxed);
+                if (th.joinable()) th.join();
+            }
+        } watcher_guard{req_active, prefill_hb_enabled, disconnect_watcher};
+
         // Build structured turns preserving exact multimodal media positions + OpenAI tool calls/responses
         struct Turn {
             std::string role;
@@ -870,7 +943,8 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                 Turn tr;
                 tr.role = role;
                 if (auto* c = m.get("content")) {
-                    if (!append_content_pieces(*c, engine, tr.pieces, total_media_ms, merr)) {
+                    if (!append_content_pieces(*c, engine, tr.pieces, total_media_ms, merr, &client_disconnected)) {
+                        if (client_disconnected.load(std::memory_order_relaxed)) return;
                         send_json_resp(cli, 400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(merr) + "\"}}");
                         return;
                     }
@@ -938,8 +1012,12 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
         bool think = cfg.enable_thinking;
         if (auto* et = req.get("enable_thinking")) think = et->as_bool(think);
         if (auto* re = req.get("reasoning_effort")) {
-            if (re->as_str() == "none") think = false;
-            else think = true;
+            const std::string eff = re->as_str();
+            if (eff == "none") { think = false; sp.thinking_budget = 0; }
+            else if (eff == "low") { think = true; sp.thinking_budget = 256; }
+            else if (eff == "medium") { think = true; sp.thinking_budget = 512; }
+            else if (eff == "high") { think = true; sp.thinking_budget = 2048; }
+            else { think = true; }
         }
         if (auto* ctk = req.get("chat_template_kwargs"); ctk && ctk->is_object()) {
             if (auto* et = ctk->get("enable_thinking")) think = et->as_bool(think);
@@ -1004,55 +1082,22 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             std::chrono::system_clock::now().time_since_epoch()).count();
         const std::string cmpl_id = "chatcmpl-obs-" + std::to_string(g_call_seq.fetch_add(1, std::memory_order_relaxed));
 
+        const auto ends_with = [](const std::string& s, const std::string& suf) -> bool {
+            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+        };
+        const bool is_aside = (sp.max_tokens <= 8 && visual_spans.empty()) || ends_with(hdr.session_id, "-aside");
+        if (client_disconnected.load(std::memory_order_relaxed)) return;
+
         GenerateResult res;
         std::string gerr;
 
         if (stream) {
             send_sse_headers(cli);
-            std::mutex sock_mu;
-            auto safe_send = [&](const std::string& s) -> bool {
-                std::lock_guard<std::mutex> slk(sock_mu);
-                return send_str(cli, s);
-            };
-            // Send immediate SSE comment + 2s keepalive heartbeats + 200ms client-disconnect probe during prefill
-            // so clients (Hermes, httpx, proxies) never mark long prefills as stale AND cancelled requests abort <250ms!
-            std::atomic<bool> prefill_active{true};
-            std::atomic<bool> client_disconnected{false};
-            if (!safe_send(": obsidian-prefill\n\n")) {
-                client_disconnected.store(true, std::memory_order_relaxed);
+            // Side-lane and short requests send zero SSE comment overhead so token 1 hits the wire immediately;
+            // long prefills still emit 2s keepalives via disconnect_watcher once prefill_hb_enabled is true.
+            if (!is_aside) {
+                prefill_hb_enabled.store(true, std::memory_order_relaxed);
             }
-            std::thread hb_thread([&]() {
-                int ticks = 0;
-                while (prefill_active.load(std::memory_order_relaxed) &&
-                       !g_shutdown_requested.load(std::memory_order_relaxed)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                    if (!prefill_active.load(std::memory_order_relaxed)) break;
-                    // Fast non-blocking peer-close detection so cancelled prefill releases GPU mutex in <250ms!
-#ifndef _WIN32
-                    char peek_b = 0;
-                    ssize_t pr = ::recv(cli, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
-                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                        client_disconnected.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-#endif
-                    if (++ticks >= 10) {
-                        ticks = 0;
-                        if (!safe_send(": keepalive\n\n")) {
-                            client_disconnected.store(true, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                }
-            });
-            struct HbGuard {
-                std::atomic<bool>& flag;
-                std::thread& th;
-                ~HbGuard() {
-                    flag.store(false, std::memory_order_relaxed);
-                    if (th.joinable()) th.join();
-                }
-            } hb_guard{prefill_active, hb_thread};
 
             int block_idx = 0;
             bool block_open = false;
@@ -1156,7 +1201,7 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             };
 
             const bool ok = engine.generate_multimodal(ids, visual_spans, sp, [&](int32_t, const std::string& piece) -> bool {
-                prefill_active.store(false, std::memory_order_relaxed);
+                prefill_hb_enabled.store(false, std::memory_order_relaxed);
                 if (g_shutdown_requested.load(std::memory_order_relaxed) ||
                     client_disconnected.load(std::memory_order_relaxed)) return false;
                 if (piece == "<think>") {
@@ -1179,6 +1224,17 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     if (safe_n > 0) {
                         if (!emit_think_text(think_utf8_buf.substr(0, safe_n))) return false;
                         think_utf8_buf.erase(0, safe_n);
+                    }
+                    return true;
+                }
+
+                // Zero-buffer fast path when no tools are defined: stream every complete UTF-8 token immediately!
+                if (!has_tools) {
+                    pending_buf += piece;
+                    const size_t safe_n = utf8_complete_prefix_len(pending_buf);
+                    if (safe_n > 0) {
+                        if (!emit_visible_text(sanitize_utf8(pending_buf.substr(0, safe_n)))) return false;
+                        pending_buf.erase(0, safe_n);
                     }
                     return true;
                 }
@@ -1243,10 +1299,15 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
                     }
                     return true;
                 }
-            }, res, gerr, &client_disconnected);
+            }, res, gerr, &client_disconnected, hdr.session_id, is_aside);
 
-            prefill_active.store(false, std::memory_order_relaxed);
-            if (hb_thread.joinable()) hb_thread.join();
+            prefill_hb_enabled.store(false, std::memory_order_relaxed);
+            req_active.store(false, std::memory_order_relaxed);
+            if (disconnect_watcher.joinable()) disconnect_watcher.join();
+
+            if (client_disconnected.load(std::memory_order_relaxed)) {
+                return;
+            }
 
             if (!ok) {
                 if (is_anthropic) {
@@ -1300,10 +1361,13 @@ void handle_client(sock_t cli, ObsidianEngine& engine, const ServerConfig& cfg) 
             return;
         }
 
-        if (!engine.generate_multimodal(ids, visual_spans, sp, nullptr, res, gerr)) {
+        if (!engine.generate_multimodal(ids, visual_spans, sp, nullptr, res, gerr, &client_disconnected, hdr.session_id, is_aside)) {
+            if (client_disconnected.load(std::memory_order_relaxed)) return;
             send_json_resp(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"" + json_escape(gerr) + "\"}}");
             return;
         }
+        req_active.store(false, std::memory_order_relaxed);
+        if (disconnect_watcher.joinable()) disconnect_watcher.join();
 
         std::string clean_text;
         std::vector<ParsedToolCall> tool_calls;
@@ -1442,6 +1506,8 @@ bool parse_http_header_block(const std::string& hdr_block, ParsedHttpHeader& out
             std::transform(vlow.begin(), vlow.end(), vlow.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (vlow.find("chunked") != std::string::npos) out.chunked = true;
+        } else if (key == "x-session-id") {
+            out.session_id = trim_ws(val);
         }
     }
     return true;

@@ -8,6 +8,7 @@
 #include "obsidian/vision.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -25,6 +26,7 @@ struct SamplingParams {
     float top_p       = 0.95f;
     float min_p       = 0.05f;
     int   max_tokens  = 2048;
+    int   thinking_budget = 0; // 0 = unlimited, >0 = max tokens inside <think> before auto-closing
     uint64_t seed     = 42;
     bool  greedy      = false;
     std::vector<std::string> stop;
@@ -92,7 +94,8 @@ public:
         EncodedImage& out,
         double& out_media_ms,
         std::string& err,
-        int max_pixels = 589824);
+        int max_pixels = 589824,
+        const std::atomic<bool>* cancel_flag = nullptr);
 
     // Token callback receives (token_id, piece_text); return false to cancel generation early
     bool generate(
@@ -102,7 +105,7 @@ public:
         GenerateResult& out,
         std::string& err);
 
-    // Multimodal generation with visual embedding spans injected at <|image_pad|> positions
+    // Multimodal generation with visual embedding spans, x-session-id prefix pinning, and side-lane preemption
     bool generate_multimodal(
         const std::vector<int32_t>& prompt_tokens,
         const std::vector<VisualEmbedSpan>& visual_spans,
@@ -110,7 +113,9 @@ public:
         const std::function<bool(int32_t, const std::string&)>& on_token,
         GenerateResult& out,
         std::string& err,
-        const std::atomic<bool>* cancel_flag = nullptr);
+        const std::atomic<bool>* cancel_flag = nullptr,
+        const std::string& session_id = {},
+        bool is_aside = false);
 
     // Raw logits evaluation of a prompt (used for parity testing)
     bool eval_prompt_logits(
@@ -140,6 +145,10 @@ private:
     std::vector<float> logits_;
     EngineMetrics metrics_;
     mutable std::mutex mu_;
+    mutable std::condition_variable gpu_cv_;
+    bool gpu_busy_ = false;
+    bool main_active_ = false;
+    std::atomic<int> aside_waiting_{0};
     mutable std::mutex metrics_mu_;
     std::atomic<int> active_requests_{0};
 };

@@ -128,7 +128,8 @@ bool ObsidianEngine::init(
 }
 
 void ObsidianEngine::clear_session() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
+    gpu_cv_.wait(lk, [&]() { return !gpu_busy_ && !main_active_; });
     pool_.reset_all();
     if (dflash2_.loaded()) dflash2_.reset();
     if (dflash2_gpu_) backend_->reset_dflash2_gpu();
@@ -264,7 +265,22 @@ bool ObsidianEngine::eval_prompt_logits(
     StepStats* stats,
     std::string& err)
 {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
+    gpu_cv_.wait(lk, [&]() { return !gpu_busy_ && !main_active_; });
+    gpu_busy_ = true;
+    struct BusyReset {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& busy;
+        std::unique_lock<std::mutex>& lk;
+        ~BusyReset() {
+            if (!lk.owns_lock()) lk.lock();
+            busy = false;
+            lk.unlock();
+            cv.notify_all();
+        }
+    } br{mu_, gpu_cv_, gpu_busy_, lk};
+
     if (prompt_tokens.empty()) { err = "empty prompt"; return false; }
     auto& sl = pool_.slot(0);
     sl.handle->reset();
@@ -286,15 +302,16 @@ bool ObsidianEngine::encode_image_rgb(
     EncodedImage& out,
     double& out_media_ms,
     std::string& err,
-    int max_pixels)
+    int max_pixels,
+    const std::atomic<bool>* cancel_flag)
 {
-    std::lock_guard<std::mutex> lk(mu_);
     out_media_ms = 0.0;
     if (!vision_.loaded()) {
         err = "vision encoder not loaded in this .basalt pack";
         return false;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock<std::mutex> lk(mu_);
     if (media_hash != 0) {
         for (const auto& entry : media_cache_) {
             if (entry.hash == media_hash) {
@@ -304,6 +321,20 @@ bool ObsidianEngine::encode_image_rgb(
             }
         }
     }
+    while (gpu_busy_ || aside_waiting_.load(std::memory_order_acquire) > 0) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            err = "cancelled before vision encode";
+            return false;
+        }
+        gpu_cv_.wait_for(lk, std::chrono::milliseconds(10));
+    }
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        err = "cancelled before vision encode";
+        return false;
+    }
+    gpu_busy_ = true;
+    lk.unlock();
+
     bool ok = false;
     if (vision_gpu_) {
         ok = backend_->encode_vision_gpu(vision_, img, out, err, max_pixels);
@@ -311,12 +342,22 @@ bool ObsidianEngine::encode_image_rgb(
         ok = vision_.encode_rgb(img, out, err, max_pixels);
     }
     out_media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!ok) return false;
-    if (media_hash != 0) {
-        if (media_cache_.size() >= 32) media_cache_.pop_front();
-        media_cache_.push_back({media_hash, out});
+
+    lk.lock();
+    if (ok && media_hash != 0) {
+        bool exists = false;
+        for (const auto& entry : media_cache_) {
+            if (entry.hash == media_hash) { exists = true; break; }
+        }
+        if (!exists) {
+            if (media_cache_.size() >= 32) media_cache_.pop_front();
+            media_cache_.push_back({media_hash, out});
+        }
     }
-    return true;
+    gpu_busy_ = false;
+    lk.unlock();
+    gpu_cv_.notify_all();
+    return ok;
 }
 
 bool ObsidianEngine::generate(
@@ -337,7 +378,9 @@ bool ObsidianEngine::generate_multimodal(
     const std::function<bool(int32_t, const std::string&)>& on_token,
     GenerateResult& out,
     std::string& err,
-    const std::atomic<bool>* cancel_flag)
+    const std::atomic<bool>* cancel_flag,
+    const std::string& session_id,
+    bool is_aside)
 {
     struct ActiveGuard {
         std::atomic<int>& counter;
@@ -345,7 +388,6 @@ bool ObsidianEngine::generate_multimodal(
         ~ActiveGuard() { counter.fetch_sub(1, std::memory_order_relaxed); }
     } active_guard(active_requests_);
 
-    std::lock_guard<std::mutex> lk(mu_);
     out = GenerateResult{};
     if (prompt_tokens.empty()) { err = "empty prompt"; return false; }
     if (static_cast<int>(prompt_tokens.size()) >= plan_.max_ctx) {
@@ -361,6 +403,43 @@ bool ObsidianEngine::generate_multimodal(
         }
     }
 
+    const bool aside_lane = is_aside && (pool_.num_slots() >= 2);
+    struct AsideWaitGuard {
+        std::atomic<int>& waiting;
+        bool active = false;
+        void clear() {
+            if (active) {
+                waiting.fetch_sub(1, std::memory_order_release);
+                active = false;
+            }
+        }
+        ~AsideWaitGuard() { clear(); }
+    } aside_wait_guard{aside_waiting_, false};
+
+    if (is_aside) {
+        aside_waiting_.fetch_add(1, std::memory_order_release);
+        aside_wait_guard.active = true;
+    }
+
+    std::unique_lock<std::mutex> lk(mu_);
+    while (true) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            out.stop_reason = "cancelled";
+            err = "request cancelled while waiting for GPU turn";
+            return false;
+        }
+        const bool can_enter = aside_lane
+            ? (!gpu_busy_)
+            : (is_aside ? (!gpu_busy_ && !main_active_)
+                        : (!gpu_busy_ && !main_active_ && aside_waiting_.load(std::memory_order_acquire) == 0));
+        if (can_enter) break;
+        gpu_cv_.wait_for(lk, std::chrono::milliseconds(5));
+    }
+
+    gpu_busy_ = true;
+    if (!aside_lane) main_active_ = true;
+    aside_wait_guard.clear();
+
     SamplingParams sp = sp_in;
     sp.max_tokens = std::clamp(sp.max_tokens, 1, std::max(1, plan_.max_ctx - static_cast<int>(prompt_tokens.size())));
     if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) sp.temperature = 0.0f;
@@ -368,16 +447,71 @@ bool ObsidianEngine::generate_multimodal(
 
     out.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
-    // Acquire best-matching slot from SessionPool (longest exact prefix match or LRU, media-hash validated)
+    // Acquire best-matching unpinned slot (x-session-id isolated, live or checkpoint prefix reuse)
     std::vector<std::pair<int, uint64_t>> media_tags;
     media_tags.reserve(visual_spans.size());
     for (const auto& vs : visual_spans) {
         media_tags.push_back({vs.token_pos, vs.media_hash});
     }
-    const SlotMatch match = pool_.acquire_for_prompt(prompt_tokens, media_tags);
+    const SlotMatch match = pool_.acquire_for_prompt(prompt_tokens, media_tags, session_id, is_aside);
     SessionSlot& sl = pool_.slot(match.slot_id);
     const size_t common = match.matched_prefix;
     out.cached_tokens = static_cast<int>(common);
+
+    bool holds_gpu = true;
+    const bool holds_main = !aside_lane;
+    struct LaneReleaseGuard {
+        ObsidianEngine& self;
+        std::unique_lock<std::mutex>& lk;
+        int slot_id;
+        bool& holds_gpu;
+        bool holds_main;
+        ~LaneReleaseGuard() {
+            if (!lk.owns_lock()) lk.lock();
+            self.pool_.release_slot(slot_id);
+            if (holds_gpu) {
+                self.gpu_busy_ = false;
+                holds_gpu = false;
+            }
+            if (holds_main) {
+                self.main_active_ = false;
+            }
+            lk.unlock();
+            self.gpu_cv_.notify_all();
+        }
+    } lane_guard{*this, lk, match.slot_id, holds_gpu, holds_main};
+
+    // Release mutex while running GPU work (gpu_busy_ guarantees exclusive GPU access while
+    // letting incoming side-lane threads immediately post aside_waiting_ without lock stalls)
+    lk.unlock();
+
+    auto yield_for_aside_or_cancel = [&]() -> bool {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            return false;
+        }
+        if (aside_lane || aside_waiting_.load(std::memory_order_acquire) == 0) {
+            return true;
+        }
+        lk.lock();
+        gpu_busy_ = false;
+        holds_gpu = false;
+        gpu_cv_.notify_all();
+        while (gpu_busy_ || aside_waiting_.load(std::memory_order_acquire) > 0) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                lk.unlock();
+                return false;
+            }
+            gpu_cv_.wait_for(lk, std::chrono::milliseconds(5));
+        }
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            lk.unlock();
+            return false;
+        }
+        gpu_busy_ = true;
+        holds_gpu = true;
+        lk.unlock();
+        return true;
+    };
 
     auto sync_pool_metrics = [&]() {
         std::lock_guard<std::mutex> mlk(metrics_mu_);
@@ -398,9 +532,11 @@ bool ObsidianEngine::generate_multimodal(
             sl.ckpt_tokens[k].clear();
             sl.ckpt_media[k].clear();
         }
-        if (dflash2_.loaded()) dflash2_.reset();
-        if (dflash2_gpu_) backend_->reset_dflash2_gpu();
-        dflash2_slot_id_ = -1;
+        if (!is_aside) {
+            if (dflash2_.loaded()) dflash2_.reset();
+            if (dflash2_gpu_) backend_->reset_dflash2_gpu();
+            dflash2_slot_id_ = -1;
+        }
         {
             std::lock_guard<std::mutex> mlk(metrics_mu_);
             metrics_.failed_requests++;
@@ -409,14 +545,14 @@ bool ObsidianEngine::generate_multimodal(
         return false;
     };
 
-    // Reset DFlash2 ring if we switched slots, evicted a slot, or restored a prefix checkpoint
-    if (match.needed_reset || match.used_checkpoint || match.slot_id != dflash2_slot_id_) {
+    // Only main lane uses DFlash2; side lane (max_tokens <= 8) skips speculative overhead and never disturbs main DFlash2 state
+    const bool spec_on = !is_aside && use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 8;
+    if (!is_aside && (match.needed_reset || match.used_checkpoint || match.slot_id != dflash2_slot_id_)) {
         if (dflash2_.loaded()) dflash2_.reset();
         if (dflash2_gpu_) backend_->reset_dflash2_gpu();
         dflash2_slot_id_ = match.slot_id;
     }
 
-    const bool spec_on = use_dflash2_ && dflash2_.loaded() && sp.max_tokens > 1;
     const int n_new = static_cast<int>(prompt_tokens.size() - common);
 
     // Build interleaved 3D M-RoPE position table (t, h, w) for multimodal prompts:
@@ -457,21 +593,29 @@ bool ObsidianEngine::generate_multimodal(
         sl.handle->set_mrope(mrope_thw.data(), static_cast<int>(prompt_tokens.size()), tail_delta);
     }
 
-    // Identify natural chat-turn checkpoint boundaries (<|im_end|>) for instant multi-turn & system-prompt reuse
+    // Identify natural chat-turn checkpoint boundaries (<|im_end|>) for instant multi-turn & partial-speech reuse:
+    //   ckpt[0] = end of system prompt (first <|im_end|> >= 16 tokens)
+    //   ckpt[1] = end of ALL COMPLETED PRIOR TURNS (second-to-last <|im_end|>, right before the current user turn
+    //             that changes on every partial speech update!). Falls back to last <|im_end|> only if <= 1 boundary.
     const int32_t im_end = tokenizer_.im_end_id();
     size_t sys_ckpt_pos = 0;
-    size_t turn_ckpt_pos = 0;
-    if (im_end >= 0 && prompt_tokens.size() > 64) {
+    size_t prev_turn_ckpt_pos = 0;
+    size_t last_im_end_pos = 0;
+    if (im_end >= 0 && prompt_tokens.size() > 20) {
         for (size_t i = 0; i + 4 < prompt_tokens.size(); ++i) {
             if (prompt_tokens[i] == im_end) {
                 const size_t boundary = i + 1;
-                if (sys_ckpt_pos == 0 && boundary >= 256) {
+                if (sys_ckpt_pos == 0 && boundary >= 16) {
                     sys_ckpt_pos = boundary;
                 }
-                turn_ckpt_pos = boundary;
+                if (last_im_end_pos > 0) {
+                    prev_turn_ckpt_pos = last_im_end_pos;
+                }
+                last_im_end_pos = boundary;
             }
         }
     }
+    const size_t turn_ckpt_pos = (prev_turn_ckpt_pos > sys_ckpt_pos) ? prev_turn_ckpt_pos : last_im_end_pos;
 
     // Build ordered prefill segments ending at sys_ckpt_pos (ckpt 0), turn_ckpt_pos (ckpt 1), and prompt end
     struct PrefillSeg { size_t end_pos; int save_ckpt; };
@@ -483,7 +627,7 @@ bool ObsidianEngine::generate_multimodal(
         cur_pos = sys_ckpt_pos;
     }
     if (turn_ckpt_pos > cur_pos && turn_ckpt_pos < prompt_tokens.size() &&
-        (turn_ckpt_pos - common) >= 8) {
+        (sl.ckpt_tokens[1].size() != turn_ckpt_pos)) {
         segs.push_back({turn_ckpt_pos, 1});
         cur_pos = turn_ckpt_pos;
     }
@@ -491,6 +635,7 @@ bool ObsidianEngine::generate_multimodal(
         segs.push_back({prompt_tokens.size(), -1});
     }
 
+    std::vector<float> local_logits(static_cast<size_t>(vocab_size));
     std::vector<float> tap_buf;
     int tap_rows = 0;
     int tap_collected = 0;
@@ -503,62 +648,81 @@ bool ObsidianEngine::generate_multimodal(
         tap_buf.resize(static_cast<size_t>(tap_rows) * tap_stride);
     }
 
+    auto abort_prefill_cancelled = [&]() -> bool {
+        // Clean abort: reset uncommitted live state while preserving saved checkpoints [0..1]
+        sl.handle->reset();
+        sl.cached_tokens.clear();
+        sl.cached_media.clear();
+        if (!is_aside) {
+            if (dflash2_.loaded()) dflash2_.reset();
+            if (dflash2_gpu_) backend_->reset_dflash2_gpu();
+            dflash2_slot_id_ = -1;
+        }
+        out.stop_reason = "cancelled";
+        if (err.empty()) err = "request cancelled by client during prefill";
+        sync_pool_metrics();
+        return false;
+    };
+
+    const int kPreemptChunk = (!aside_lane && pool_.num_slots() >= 2) ? ((n_new <= 512) ? 64 : 128) : 512;
     const auto t_pp0 = std::chrono::steady_clock::now();
     size_t seg_start = common;
     for (size_t si = 0; si < segs.size(); ++si) {
         const size_t seg_end = segs[si].end_pos;
-        const int seg_n = static_cast<int>(seg_end - seg_start);
         const bool is_last_seg = (si + 1 == segs.size());
 
-        std::vector<float> seg_taps_buf;
-        TapCapture seg_taps{};
-        const TapCapture* tap_ptr = nullptr;
-        int want_tail = 0;
-        if (spec_on && seg_end > tap_global_start) {
-            const size_t ov_start = std::max(seg_start, tap_global_start);
-            want_tail = static_cast<int>(seg_end - ov_start);
-            seg_taps_buf.resize(static_cast<size_t>(want_tail) * tap_stride);
-            seg_taps.target_layers = dflash2_.config().target_layers.data();
-            seg_taps.n_targets = dflash2_.tap_count();
-            seg_taps.out_taps = seg_taps_buf.data();
-            seg_taps.max_rows = want_tail;
-            seg_taps.gpu_only = false;
-            tap_ptr = &seg_taps;
+        size_t chunk_pos = seg_start;
+        while (chunk_pos < seg_end) {
+            if (!yield_for_aside_or_cancel()) {
+                return abort_prefill_cancelled();
+            }
+            const int chunk_n = static_cast<int>(std::min<size_t>(static_cast<size_t>(kPreemptChunk), seg_end - chunk_pos));
+            const size_t chunk_end = chunk_pos + static_cast<size_t>(chunk_n);
+            const bool is_final_chunk = is_last_seg && (chunk_end == seg_end);
+
+            std::vector<float> seg_taps_buf;
+            TapCapture seg_taps{};
+            const TapCapture* tap_ptr = nullptr;
+            int want_tail = 0;
+            if (spec_on && chunk_end > tap_global_start) {
+                const size_t ov_start = std::max(chunk_pos, tap_global_start);
+                want_tail = static_cast<int>(chunk_end - ov_start);
+                seg_taps_buf.resize(static_cast<size_t>(want_tail) * tap_stride);
+                seg_taps.target_layers = dflash2_.config().target_layers.data();
+                seg_taps.n_targets = dflash2_.tap_count();
+                seg_taps.out_taps = seg_taps_buf.data();
+                seg_taps.max_rows = want_tail;
+                seg_taps.gpu_only = false;
+                tap_ptr = &seg_taps;
+            }
+
+            if (!backend_->forward_prompt(
+                    *sl.handle,
+                    prompt_tokens.data() + chunk_pos,
+                    chunk_n,
+                    static_cast<int>(chunk_pos),
+                    is_final_chunk ? local_logits.data() : nullptr,
+                    nullptr,
+                    err,
+                    tap_ptr,
+                    visual_spans.empty() ? nullptr : visual_spans.data(),
+                    static_cast<int>(visual_spans.size()),
+                    cancel_flag)) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                    return abort_prefill_cancelled();
+                }
+                return fail_and_recover();
+            }
+            if (tap_ptr && want_tail > 0) {
+                const size_t dst_row = std::max(chunk_pos, tap_global_start) - tap_global_start;
+                std::memcpy(tap_buf.data() + dst_row * tap_stride,
+                            seg_taps_buf.data(),
+                            static_cast<size_t>(want_tail) * tap_stride * sizeof(float));
+                tap_collected += want_tail;
+            }
+            chunk_pos = chunk_end;
         }
 
-        if (!backend_->forward_prompt(
-                *sl.handle,
-                prompt_tokens.data() + seg_start,
-                seg_n,
-                static_cast<int>(seg_start),
-                is_last_seg ? logits_.data() : nullptr,
-                nullptr,
-                err,
-                tap_ptr,
-                visual_spans.empty() ? nullptr : visual_spans.data(),
-                static_cast<int>(visual_spans.size()),
-                cancel_flag)) {
-            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-                // Clean abort without corrupting previously saved checkpoints if we can just reset live state
-                sl.handle->reset();
-                sl.cached_tokens.clear();
-                sl.cached_media.clear();
-                if (dflash2_.loaded()) dflash2_.reset();
-                if (dflash2_gpu_) backend_->reset_dflash2_gpu();
-                dflash2_slot_id_ = -1;
-                out.stop_reason = "cancelled";
-                sync_pool_metrics();
-                return false;
-            }
-            return fail_and_recover();
-        }
-        if (tap_ptr && want_tail > 0) {
-            const size_t dst_row = std::max(seg_start, tap_global_start) - tap_global_start;
-            std::memcpy(tap_buf.data() + dst_row * tap_stride,
-                        seg_taps_buf.data(),
-                        static_cast<size_t>(want_tail) * tap_stride * sizeof(float));
-            tap_collected += want_tail;
-        }
         if (segs[si].save_ckpt >= 0) {
             const int cid = segs[si].save_ckpt;
             if (sl.handle->save_checkpoint(cid)) {
@@ -592,7 +756,11 @@ bool ObsidianEngine::generate_multimodal(
     std::mt19937_64 rng(sp.seed);
     const auto t_tg0 = std::chrono::steady_clock::now();
 
+    const auto close_think_ids = tokenizer_.encode("</think>", true);
+    const int32_t close_think_id = close_think_ids.empty() ? -1 : close_think_ids[0];
     bool in_think = false;
+    int think_tokens = 0;
+    bool force_close_think = false;
     bool finished = false;
 
     auto record_success_metrics = [&]() {
@@ -611,6 +779,11 @@ bool ObsidianEngine::generate_multimodal(
     };
 
     auto emit_token = [&](int32_t tok) -> bool {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            out.stop_reason = "cancelled";
+            finished = true;
+            return false;
+        }
         if (tokenizer_.is_stop_token(tok)) {
             out.stop_reason = "end_turn";
             finished = true;
@@ -621,7 +794,13 @@ bool ObsidianEngine::generate_multimodal(
         out.generated_tokens++;
         if (piece == "<think>") { in_think = true; }
         else if (piece == "</think>") { in_think = false; }
-        else if (in_think) out.thinking += piece;
+        else if (in_think) {
+            out.thinking += piece;
+            think_tokens++;
+            if (sp.thinking_budget > 0 && close_think_id >= 0 && think_tokens >= sp.thinking_budget) {
+                force_close_think = true;
+            }
+        }
         else out.text += piece;
 
         // Check user-supplied stop sequences against visible answer text
@@ -650,27 +829,50 @@ bool ObsidianEngine::generate_multimodal(
         return true;
     };
 
-    int32_t anchor = sample_token(logits_.data(), vocab_size, sp, rng);
+    int32_t anchor = sample_token(local_logits.data(), vocab_size, sp, rng);
     if (!emit_token(anchor)) {
         out.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tg0).count();
         record_success_metrics();
         return true;
     }
 
-    const bool suffix_enabled = !(std::getenv("OBSIDIAN_NO_SUFFIX") != nullptr &&
-                                  std::getenv("OBSIDIAN_NO_SUFFIX")[0] == '1');
+    const bool suffix_enabled = !is_aside && !(std::getenv("OBSIDIAN_NO_SUFFIX") != nullptr &&
+                                               std::getenv("OBSIDIAN_NO_SUFFIX")[0] == '1');
 
     auto run_t1_or_suffix_step = [&](int& suffix_cooldown, std::vector<int32_t>& sfx_draft, std::vector<int32_t>& sfx_cand) -> bool {
+        if (!yield_for_aside_or_cancel()) {
+            out.stop_reason = "cancelled";
+            finished = true;
+            return true;
+        }
         const int next_pos = static_cast<int>(sl.cached_tokens.size());
         if (next_pos >= plan_.max_ctx) {
             out.stop_reason = "max_tokens";
             finished = true;
             return true;
         }
+
+        // Enforce reasoning_effort thinking budget cleanly by feeding </think> into KV state
+        if (force_close_think && close_think_id >= 0) {
+            force_close_think = false;
+            const float* zc_logits = nullptr;
+            std::string zc_err;
+            if (!backend_->forward_token_zerocopy(*sl.handle, anchor, next_pos, zc_logits, nullptr, zc_err)) {
+                if (!zc_err.empty()) { err = zc_err; return false; }
+                if (!backend_->forward_token(*sl.handle, anchor, next_pos, local_logits.data(), nullptr, err)) {
+                    return false;
+                }
+            }
+            sl.cached_tokens.push_back(anchor);
+            anchor = close_think_id;
+            emit_token(anchor);
+            return true;
+        }
+
         const int rem_ctx = plan_.max_ctx - next_pos;
         const int rem_tok = sp.max_tokens - out.generated_tokens;
 
-        if (suffix_enabled && suffix_cooldown == 0 && rem_ctx >= 4 && rem_tok >= 3) {
+        if (suffix_enabled && suffix_cooldown == 0 && rem_ctx >= 4 && rem_tok >= 3 && sp.thinking_budget == 0) {
             const int max_k = std::min({6, rem_ctx - 1, rem_tok});
             const int k = find_suffix_draft(sl.cached_tokens, anchor, max_k, sfx_draft);
             if (k >= 3) {
@@ -726,11 +928,11 @@ bool ObsidianEngine::generate_multimodal(
             err = zc_err;
             return false;
         }
-        if (!backend_->forward_token(*sl.handle, anchor, next_pos, logits_.data(), nullptr, err)) {
+        if (!backend_->forward_token(*sl.handle, anchor, next_pos, local_logits.data(), nullptr, err)) {
             return false;
         }
         sl.cached_tokens.push_back(anchor);
-        anchor = sample_token(logits_.data(), vocab_size, sp, rng);
+        anchor = sample_token(local_logits.data(), vocab_size, sp, rng);
         emit_token(anchor);
         return true;
     };
@@ -756,7 +958,11 @@ bool ObsidianEngine::generate_multimodal(
         int df_rounds = 0;
 
         while (!finished) {
-            if (!dflash2_active) {
+            if (!yield_for_aside_or_cancel()) {
+                out.stop_reason = "cancelled";
+                break;
+            }
+            if (!dflash2_active || force_close_think) {
                 if (!run_t1_or_suffix_step(suffix_cooldown, sfx_draft, sfx_cand)) {
                     return fail_and_recover();
                 }
@@ -772,11 +978,11 @@ bool ObsidianEngine::generate_multimodal(
             const int rem_tok = sp.max_tokens - out.generated_tokens;
             const int W = std::min({B, rem_ctx, rem_tok + 1});
             if (W <= 1) {
-                if (!backend_->forward_token(*sl.handle, anchor, pos0, logits_.data(), nullptr, err)) {
+                if (!backend_->forward_token(*sl.handle, anchor, pos0, local_logits.data(), nullptr, err)) {
                     return fail_and_recover();
                 }
                 sl.cached_tokens.push_back(anchor);
-                anchor = sample_token(logits_.data(), vocab_size, sp, rng);
+                anchor = sample_token(local_logits.data(), vocab_size, sp, rng);
                 emit_token(anchor);
                 break;
             }
