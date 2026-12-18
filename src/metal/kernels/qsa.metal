@@ -505,9 +505,10 @@ struct IdxSelectParams {
 };
 
 inline uint32_t float_to_ordered_u32(float f) {
-    uint32_t u = as_type<uint32_t>(f);
-    uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
-    return u ^ mask;
+    const float v = f + 0.0f;
+    if (!(v == v)) return 0u;
+    uint32_t u = as_type<uint32_t>(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
 kernel void qsa_indexer_select_topk(
@@ -517,86 +518,107 @@ kernel void qsa_indexer_select_topk(
     uint                      tid     [[thread_index_in_threadgroup]])
 {
     threadgroup atomic_uint hist[256];
-    threadgroup uint        prefix;
-    threadgroup uint        remain;
-    threadgroup atomic_uint out_cnt;
+    threadgroup int         s_a[256];
+    threadgroup int         s_b[256];
+    threadgroup uint        s_digit;
+    threadgroup int         s_above;
 
-    const int n_blocks = p.n_blocks;
-    const int k_blocks = (p.top_k + 3) / 4; // 512 blocks = 2048 tokens
-
-    if (tid == 0u) {
-        prefix = 0u;
-        remain = uint(min(k_blocks, n_blocks));
-        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+    const int n_kv = p.n_kv;
+    const int n_bid = n_kv / 4;
+    const int nb = n_bid + 1;
+    const int width = p.top_k;
+    if (n_kv <= width) {
+        for (int j = int(tid); j < n_kv; j += 256) sel_ids[j] = j;
+        return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 4-pass MSB-first 8-bit radix select to find exact k_blocks-th largest ordered key
+    const int per = (nb + 255) / 256;
+    const int b0 = int(tid) * per;
+    const int b1 = min(b0 + per, nb);
+
+    // 4-pass MSB-first 8-bit cell-weighted radix select (matches Basalt block_topk_kernel exactly)
+    uint prefix = 0u;
+    int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint mask = (shift == 24) ? 0u : (~0u << (shift + 8));
-        const uint pfx = prefix;
-
-        for (int b = int(tid); b < n_blocks; b += 256) {
-            uint key = float_to_ordered_u32(scores[b]);
-            if ((key & mask) == pfx) {
-                uint bucket = (key >> shift) & 0xFFu;
-                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+        const uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        for (int b = b0; b < b1; ++b) {
+            const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+            if (w <= 0) continue;
+            const uint k = float_to_ordered_u32(scores[b]);
+            if ((k & hi_mask) == (prefix & hi_mask)) {
+                atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], uint(w), memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (tid == 0u) {
-            uint rem = remain;
-            for (int buck = 255; buck >= 0; --buck) {
-                uint c = atomic_load_explicit(&hist[buck], memory_order_relaxed);
-                if (c >= rem) {
-                    prefix = pfx | (uint(buck) << shift);
-                    remain = rem;
-                    break;
-                }
-                rem -= c;
+            int cum = above;
+            int d = 255;
+            for (; d > 0; --d) {
+                const int c = int(atomic_load_explicit(&hist[d], memory_order_relaxed));
+                if (cum + c >= width) break;
+                cum += c;
             }
+            s_digit = uint(d);
+            s_above = cum;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= (s_digit << shift);
+        above = s_above;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const uint thresh = prefix;
-
-    // Pass 1: emit all blocks strictly greater than threshold
-    for (int b = int(tid); b < n_blocks; b += 256) {
-        uint key = float_to_ordered_u32(scores[b]);
-        if (key > thresh) {
-            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (int(slot_blk) < k_blocks) {
-                const int base = b * 4;
-                for (int c = 0; c < 4; ++c) {
-                    const int idx = int(slot_blk) * 4 + c;
-                    if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : -1;
-                    }
-                }
-            }
+    // Deterministic ascending-index tie-breaking (zero atomic race at temp=0)
+    const uint thr = prefix;
+    const int eq_budget = width - above;
+    int gt = 0, eq = 0;
+    for (int b = b0; b < b1; ++b) {
+        const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+        if (w <= 0) continue;
+        const uint k = float_to_ordered_u32(scores[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    s_a[tid] = gt;
+    s_b[tid] = eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag;
+            s_b[i] = ae;
+            ag += g;
+            ae += e;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass 2: fill remaining slots with blocks equal to threshold
-    for (int b = int(tid); b < n_blocks; b += 256) {
-        uint key = float_to_ordered_u32(scores[b]);
-        if (key == thresh) {
-            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (int(slot_blk) < k_blocks) {
-                const int base = b * 4;
-                for (int c = 0; c < 4; ++c) {
-                    const int idx = int(slot_blk) * 4 + c;
-                    if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < p.n_kv) ? (base + c) : -1;
-                    }
-                }
-            }
+    const int eq_before = s_b[tid];
+    int my_eq = clamp(eq_budget - eq_before, 0, eq);
+    const int sel = gt + my_eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_a[tid] = sel;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        int a = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int c = s_a[i];
+            s_a[i] = a;
+            a += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int wpos = s_a[tid];
+    int eq_left = my_eq;
+    for (int b = b0; b < b1; ++b) {
+        const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+        if (w <= 0) continue;
+        const uint k = float_to_ordered_u32(scores[b]);
+        if (k > thr) {
+            for (int c = 0; c < w; ++c) sel_ids[wpos++] = b * 4 + c;
+        } else if (k == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) sel_ids[wpos++] = b * 4 + c;
         }
     }
 }
@@ -765,89 +787,107 @@ kernel void qsa_indexer_select_topk_batched(
     uint                            tid       [[thread_index_in_threadgroup]])
 {
     threadgroup atomic_uint hist[256];
-    threadgroup uint        prefix;
-    threadgroup uint        remain;
-    threadgroup atomic_uint out_cnt;
+    threadgroup int         s_a[256];
+    threadgroup int         s_b[256];
+    threadgroup uint        s_digit;
+    threadgroup int         s_above;
 
     const uint t = tgid.y;
     if (t >= p.T) return;
     const int n_kv = p.pos0 + int(t) + 1;
-    if (n_kv <= p.top_k) return;
+    const int width = p.top_k;
+    if (n_kv <= width) return;
 
-    const int n_blocks = (n_kv / 4) + 1;
-    const int k_blocks = (p.top_k + 3) / 4;
+    const int n_bid = n_kv / 4;
+    const int nb = n_bid + 1;
     device const float* scores = scores_b + uint64_t(t) * p.score_stride;
-    device int32_t* sel_ids    = sel_ids_b + uint64_t(t) * uint64_t(p.top_k);
+    device int32_t* sel_ids    = sel_ids_b + uint64_t(t) * uint64_t(width);
 
-    if (tid == 0u) {
-        prefix = 0u;
-        remain = uint(min(k_blocks, n_blocks));
-        atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int per = (nb + 255) / 256;
+    const int b0 = int(tid) * per;
+    const int b1 = min(b0 + per, nb);
 
+    uint prefix = 0u;
+    int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint mask = (shift == 24) ? 0u : (~0u << (shift + 8));
-        const uint pfx = prefix;
-
-        for (int b = int(tid); b < n_blocks; b += 256) {
-            uint key = float_to_ordered_u32(scores[b]);
-            if ((key & mask) == pfx) {
-                uint bucket = (key >> shift) & 0xFFu;
-                atomic_fetch_add_explicit(&hist[bucket], 1u, memory_order_relaxed);
+        const uint hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        for (int b = b0; b < b1; ++b) {
+            const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+            if (w <= 0) continue;
+            const uint k = float_to_ordered_u32(scores[b]);
+            if ((k & hi_mask) == (prefix & hi_mask)) {
+                atomic_fetch_add_explicit(&hist[(k >> shift) & 255u], uint(w), memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (tid == 0u) {
-            uint rem = remain;
-            for (int buck = 255; buck >= 0; --buck) {
-                uint c = atomic_load_explicit(&hist[buck], memory_order_relaxed);
-                if (c >= rem) {
-                    prefix = pfx | (uint(buck) << shift);
-                    remain = rem;
-                    break;
-                }
-                rem -= c;
+            int cum = above;
+            int d = 255;
+            for (; d > 0; --d) {
+                const int c = int(atomic_load_explicit(&hist[d], memory_order_relaxed));
+                if (cum + c >= width) break;
+                cum += c;
             }
+            s_digit = uint(d);
+            s_above = cum;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= (s_digit << shift);
+        above = s_above;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const uint thresh = prefix;
-    for (int b = int(tid); b < n_blocks; b += 256) {
-        uint key = float_to_ordered_u32(scores[b]);
-        if (key > thresh) {
-            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (int(slot_blk) < k_blocks) {
-                const int base = b * 4;
-                for (int c = 0; c < 4; ++c) {
-                    const int idx = int(slot_blk) * 4 + c;
-                    if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < n_kv) ? (base + c) : -1;
-                    }
-                }
-            }
+    const uint thr = prefix;
+    const int eq_budget = width - above;
+    int gt = 0, eq = 0;
+    for (int b = b0; b < b1; ++b) {
+        const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+        if (w <= 0) continue;
+        const uint k = float_to_ordered_u32(scores[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    s_a[tid] = gt;
+    s_b[tid] = eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag;
+            s_b[i] = ae;
+            ag += g;
+            ae += e;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (int b = int(tid); b < n_blocks; b += 256) {
-        uint key = float_to_ordered_u32(scores[b]);
-        if (key == thresh) {
-            uint slot_blk = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
-            if (int(slot_blk) < k_blocks) {
-                const int base = b * 4;
-                for (int c = 0; c < 4; ++c) {
-                    const int idx = int(slot_blk) * 4 + c;
-                    if (idx < p.top_k) {
-                        sel_ids[idx] = (base + c < n_kv) ? (base + c) : -1;
-                    }
-                }
-            }
+    const int eq_before = s_b[tid];
+    int my_eq = clamp(eq_budget - eq_before, 0, eq);
+    const int sel = gt + my_eq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s_a[tid] = sel;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        int a = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int c = s_a[i];
+            s_a[i] = a;
+            a += c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int wpos = s_a[tid];
+    int eq_left = my_eq;
+    for (int b = b0; b < b1; ++b) {
+        const int w = (b < n_bid) ? 4 : (n_kv - n_bid * 4);
+        if (w <= 0) continue;
+        const uint k = float_to_ordered_u32(scores[b]);
+        if (k > thr) {
+            for (int c = 0; c < w; ++c) sel_ids[wpos++] = b * 4 + c;
+        } else if (k == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) sel_ids[wpos++] = b * 4 + c;
         }
     }
 }
