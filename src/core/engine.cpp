@@ -664,7 +664,7 @@ bool ObsidianEngine::generate_multimodal(
         return false;
     };
 
-    const int kPreemptChunk = (!aside_lane && pool_.num_slots() >= 2) ? ((n_new <= 512) ? 64 : 128) : 512;
+    const int kPreemptChunk = 512;
     const auto t_pp0 = std::chrono::steady_clock::now();
     size_t seg_start = common;
     for (size_t si = 0; si < segs.size(); ++si) {

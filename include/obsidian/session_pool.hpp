@@ -269,7 +269,45 @@ public:
             if (pick < 0) pick = 0;
             need_reset = true;
         }
+        auto try_clone_sys_ckpt = [&](int dst_idx) -> size_t {
+            // Instant 0.2ms GPU-blit of a matching pinned system-prompt checkpoint (ckpt[0]) from ANY slot
+            // so even a brand-new x-session-id never re-prefills a ~3K-token system prompt cold!
+            int best_src = -1;
+            size_t best_len = 0;
+            for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+                if (i == dst_idx) continue;
+                const auto& src = slots_[static_cast<size_t>(i)];
+                if (src.ckpt_tokens[0].size() > best_len &&
+                    media_compatible(src.ckpt_media[0], src.ckpt_tokens[0].size()) &&
+                    is_full_prefix(src.ckpt_tokens[0])) {
+                    best_src = i;
+                    best_len = src.ckpt_tokens[0].size();
+                }
+            }
+            if (best_src >= 0 && best_len > 0) {
+                auto& dst = slots_[static_cast<size_t>(dst_idx)];
+                const auto& src = slots_[static_cast<size_t>(best_src)];
+                if (dst.handle->clone_checkpoint_from(*src.handle, 0, static_cast<int>(best_len))) {
+                    dst.cached_tokens  = src.ckpt_tokens[0];
+                    dst.cached_media   = src.ckpt_media[0];
+                    dst.ckpt_tokens[0] = src.ckpt_tokens[0];
+                    dst.ckpt_media[0]  = src.ckpt_media[0];
+                    dst.ckpt_tokens[1].clear();
+                    dst.ckpt_media[1].clear();
+                    return best_len;
+                }
+            }
+            return 0;
+        };
+
         auto& sl = slots_[static_cast<size_t>(pick)];
+        const size_t cloned = try_clone_sys_ckpt(pick);
+        if (cloned > 0) {
+            sl.session_id = session_id;
+            sl.last_used_seq = ++seq_counter_;
+            sl.pinned = true;
+            return {pick, cloned, false, true};
+        }
         if (need_reset || !sl.cached_tokens.empty()) {
             sl.handle->reset();
             sl.cached_tokens.clear();

@@ -28,7 +28,7 @@ inline double ms_since(Clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
-static constexpr int kMaxBatch = 128; // Batched prefill chunk (128 tokens) & speculative verify window (W <= 8)
+static constexpr int kMaxBatch = 512; // Batched prefill chunk (512 tokens -> ~16 tok/expert full MMA!) & verify (W <= 8)
 
 // Parameter structs matching the Metal shaders byte-for-byte
 struct MoeParams {
@@ -881,6 +881,83 @@ struct MetalSession : public SessionHandle {
             ple_prev[0] = ck.ple_prev[0];
             ple_prev[1] = ck.ple_prev[1];
             cur_pos = target_pos;
+            return true;
+        }
+    }
+
+    bool clone_checkpoint_from(const SessionHandle& src_h, int ckpt_id, int target_pos) override {
+        @autoreleasepool {
+            const auto& src = static_cast<const MetalSession&>(src_h);
+            if (&src == this) return restore_checkpoint(ckpt_id, target_pos);
+            if (ckpt_id < 0 || ckpt_id >= 2 || !src.ckpt[ckpt_id].allocated || !dev_ref || !queue_ref || target_pos <= 0) {
+                return false;
+            }
+            const auto& sck = src.ckpt[ckpt_id];
+            const size_t n_gdn = gdn_state.size();
+            const size_t n_qsa = qsa.size();
+            if (sck.gdn_state.size() != n_gdn || src.qsa.size() != n_qsa) return false;
+
+            for (size_t i = 0; i < n_qsa; ++i) {
+                if (!qsa[i].ensure_capacity(target_pos)) return false;
+            }
+
+            auto& dck = ckpt[ckpt_id];
+            if (!dck.allocated) {
+                dck.gdn_state.resize(n_gdn);
+                dck.gdn_conv.resize(n_gdn);
+                dck.qsa_tail.resize(n_qsa);
+                dck.qsa_dead.resize(n_qsa);
+                for (size_t i = 0; i < n_gdn; ++i) {
+                    dck.gdn_state[i] = alloc_shared(dev_ref, gdn_state[i].length, "ckpt_gdn_state");
+                    dck.gdn_conv[i]  = alloc_shared(dev_ref, gdn_conv[i].length,  "ckpt_gdn_conv");
+                    if (!dck.gdn_state[i] || !dck.gdn_conv[i]) return false;
+                }
+                for (size_t i = 0; i < n_qsa; ++i) {
+                    dck.qsa_tail[i] = alloc_shared(dev_ref, qsa[i].idx_tail.length, "ckpt_qsa_tail");
+                    dck.qsa_dead[i] = alloc_shared(dev_ref, qsa[i].idx_dead.length, "ckpt_qsa_dead");
+                    if (!dck.qsa_tail[i] || !dck.qsa_dead[i]) return false;
+                }
+                dck.ple_hist = alloc_shared(dev_ref, ple_hist.length, "ckpt_ple_hist");
+                if (!dck.ple_hist) return false;
+                dck.allocated = true;
+            }
+
+            id<MTLCommandBuffer> cb = [queue_ref commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            for (size_t i = 0; i < n_gdn; ++i) {
+                [blit copyFromBuffer:sck.gdn_state[i] sourceOffset:0 toBuffer:gdn_state[i]     destinationOffset:0 size:gdn_state[i].length];
+                [blit copyFromBuffer:sck.gdn_conv[i]  sourceOffset:0 toBuffer:gdn_conv[i]      destinationOffset:0 size:gdn_conv[i].length];
+                [blit copyFromBuffer:sck.gdn_state[i] sourceOffset:0 toBuffer:dck.gdn_state[i] destinationOffset:0 size:gdn_state[i].length];
+                [blit copyFromBuffer:sck.gdn_conv[i]  sourceOffset:0 toBuffer:dck.gdn_conv[i]  destinationOffset:0 size:gdn_conv[i].length];
+            }
+            for (size_t i = 0; i < n_qsa; ++i) {
+                [blit copyFromBuffer:sck.qsa_tail[i] sourceOffset:0 toBuffer:qsa[i].idx_tail     destinationOffset:0 size:qsa[i].idx_tail.length];
+                [blit copyFromBuffer:sck.qsa_dead[i] sourceOffset:0 toBuffer:qsa[i].idx_dead     destinationOffset:0 size:qsa[i].idx_dead.length];
+                [blit copyFromBuffer:sck.qsa_tail[i] sourceOffset:0 toBuffer:dck.qsa_tail[i]     destinationOffset:0 size:qsa[i].idx_tail.length];
+                [blit copyFromBuffer:sck.qsa_dead[i] sourceOffset:0 toBuffer:dck.qsa_dead[i]     destinationOffset:0 size:qsa[i].idx_dead.length];
+
+                const uint64_t kv_bytes = static_cast<uint64_t>(target_pos) * static_cast<uint64_t>(qsa[i].n_kv_heads) * qsa[i].row_bytes();
+                const uint64_t pool_bytes = static_cast<uint64_t>(target_pos / 4 + 1) * static_cast<uint64_t>(qsa[i].idx_dim) * 4ull;
+                if (kv_bytes > 0 && kv_bytes <= src.qsa[i].k_pool.length && kv_bytes <= qsa[i].k_pool.length) {
+                    [blit copyFromBuffer:src.qsa[i].k_pool sourceOffset:0 toBuffer:qsa[i].k_pool destinationOffset:0 size:static_cast<NSUInteger>(kv_bytes)];
+                    [blit copyFromBuffer:src.qsa[i].v_pool sourceOffset:0 toBuffer:qsa[i].v_pool destinationOffset:0 size:static_cast<NSUInteger>(kv_bytes)];
+                }
+                if (pool_bytes > 0 && pool_bytes <= src.qsa[i].idx_pooled.length && pool_bytes <= qsa[i].idx_pooled.length) {
+                    [blit copyFromBuffer:src.qsa[i].idx_pooled sourceOffset:0 toBuffer:qsa[i].idx_pooled destinationOffset:0 size:static_cast<NSUInteger>(pool_bytes)];
+                }
+            }
+            [blit copyFromBuffer:sck.ple_hist sourceOffset:0 toBuffer:ple_hist     destinationOffset:0 size:ple_hist.length];
+            [blit copyFromBuffer:sck.ple_hist sourceOffset:0 toBuffer:dck.ple_hist destinationOffset:0 size:ple_hist.length];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusError) return false;
+
+            cur_pos = target_pos;
+            ple_prev[0] = sck.ple_prev[0];
+            ple_prev[1] = sck.ple_prev[1];
+            dck.ple_prev[0] = sck.ple_prev[0];
+            dck.ple_prev[1] = sck.ple_prev[1];
             return true;
         }
     }
@@ -2035,7 +2112,7 @@ public:
                     [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
                     [enc setBuffer:s.ff_act          offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    if (T >= 16) {
+                    if (T >= 64) {
                         dispatch(pso_moe_grp_gu_hw_, MTLSizeMake((cfg.moe_ff + 31) / 32, max_active, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         dispatch(pso_moe_grp_gu_, MTLSizeMake(cfg.moe_ff / 4, max_active, 1), MTLSizeMake(128, 1, 1));
@@ -2050,7 +2127,7 @@ public:
                     [enc setBuffer:s.moe_bucket_slot offset:0 atIndex:6];
                     [enc setBuffer:s.exp_parts_b     offset:0 atIndex:7];
                     [enc setBytes:&mp length:sizeof(mp) atIndex:8];
-                    if (T >= 16) {
+                    if (T >= 64) {
                         dispatch(pso_moe_grp_down_hw_, MTLSizeMake((H + 31) / 32, max_active, 1), MTLSizeMake(128, 1, 1));
                     } else {
                         dispatch(pso_moe_grp_down_, MTLSizeMake(H / 4, max_active, 1), MTLSizeMake(128, 1, 1));

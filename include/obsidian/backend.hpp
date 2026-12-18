@@ -44,9 +44,10 @@ struct SessionHandle {
     virtual int  current_pos() const = 0;
     virtual int  kv_capacity() const = 0;
     virtual uint64_t kv_bytes_used() const = 0;
-    // Fast GPU-to-GPU checkpoint save/restore for recurrent GDN + PLE + QSA state (ckpt_id: 0=system, 1=turn)
+    // Fast GPU-to-GPU checkpoint save/restore & cross-slot system-prompt clone (ckpt_id: 0=system, 1=turn)
     virtual bool save_checkpoint(int /*ckpt_id*/) { return false; }
     virtual bool restore_checkpoint(int /*ckpt_id*/, int /*target_pos*/) { return false; }
+    virtual bool clone_checkpoint_from(const SessionHandle& /*src*/, int /*ckpt_id*/, int /*target_pos*/) { return false; }
     // Interleaved 3D M-RoPE table [n_cells * 3] (t, h, w) for multimodal prompts; cells >= n_cells shift by tail_delta
     virtual void set_mrope(const int32_t* /*pos_thw*/, int /*n_cells*/, int /*tail_delta*/) {}
 };
