@@ -16,6 +16,18 @@ struct MoeParams {
     uint32_t n_embd;      // 2048
     uint32_t n_ff;        // 512
     uint32_t k_experts;   // 8
+    uint32_t _pad0;
+};
+
+struct MoeDownShexpParams {
+    uint64_t layer_off;
+    uint64_t blob_bytes;
+    uint64_t sh_codes_off;
+    uint64_t sh_scales_off;
+    uint32_t n_embd;      // 2048
+    uint32_t n_ff;        // 512
+    uint32_t k_experts;   // 8
+    uint32_t sh_ff;       // 512
 };
 
 // Fast 16-element sub-block dot: 8 bytes (two uint32_t) of packed FP4 nibbles x 16 floats (four float4)
@@ -116,20 +128,23 @@ kernel void nvfp4_moe_gate_up_swiglu(
     }
 }
 
-// Kernel 2: Fused Down projection + weighted router combine + plain shared expert add.
-// Each lane loads ONLY its own 1-byte scale + 8-byte qs (eliminates 4x redundant struct overfetch!).
+// Kernel 2: Super-Fused Down projection + weighted router combine + Shared Expert Down * scalar gate!
+// Eliminates 40x ffn_down_shexp dispatches, 40x shared_expert_scalar_gate dispatches,
+// 40x shexp_out[2048] DRAM round-trips, AND 7 of 8 simd_sum reductions per row!
 // Dispatch: grid = (n_embd / 4, 1, 1), threadgroup = (128, 1, 1)
 kernel void nvfp4_moe_down_combine(
-    device const uchar*     experts_base [[buffer(0)]],
-    device const float*     ff_act       [[buffer(1)]], // [8 * 512]
-    device const int32_t*   top_ids      [[buffer(2)]], // [8]
-    device const float*     top_w        [[buffer(3)]], // [8]
-    device const float*     shared_out   [[buffer(4)]], // [2048]
-    device float*           block_out    [[buffer(5)]], // [2048]
-    constant MoeParams&     p            [[buffer(6)]],
-    uint3                   tgid         [[threadgroup_position_in_grid]],
-    uint                    simd_lane    [[thread_index_in_simdgroup]],
-    uint                    simd_id      [[simdgroup_index_in_threadgroup]])
+    device const uchar*          experts_base [[buffer(0)]],
+    device const float*          ff_act       [[buffer(1)]], // [8 * 512]
+    device const int32_t*        top_ids      [[buffer(2)]], // [8]
+    device const float*          top_w        [[buffer(3)]], // [8]
+    device const uchar*          dense_i8     [[buffer(4)]], // ffn_down_shexp codes & scales
+    device const float*          shexp_act    [[buffer(5)]], // [512] SwiGLU shared expert hidden
+    device const float*          shexp_scalar [[buffer(6)]], // [1] sigmoid(dot(w_gate, mixed))
+    device float*                block_out    [[buffer(7)]], // [2048]
+    constant MoeDownShexpParams& p            [[buffer(8)]],
+    uint3                        tgid         [[threadgroup_position_in_grid]],
+    uint                         simd_lane    [[thread_index_in_simdgroup]],
+    uint                         simd_id      [[simdgroup_index_in_threadgroup]])
 {
     const uint row = tgid.x * 4u + simd_id;
     if (row >= p.n_embd) return;
@@ -143,7 +158,8 @@ kernel void nvfp4_moe_down_combine(
     const uint b = simd_lane >> 2;  // 0..7
     const uint s = simd_lane & 3u;  // 0..3
 
-    float total_acc = 0.0f;
+    // Accumulate weighted sub-block contributions across all K=8 experts BEFORE a single simd_sum!
+    float lane_acc = 0.0f;
     for (uint e = 0u; e < p.k_experts; ++e) {
         const int32_t eid = top_ids[e];
         const float rw = top_w[e];
@@ -157,11 +173,29 @@ kernel void nvfp4_moe_down_combine(
         device const float4* xs4 = (device const float4*)(ff_act + e * p.n_ff + b * 64u + s * 16u);
 
         const float sub_sum = nvfp4_subblock_dot(q_ptr[0], q_ptr[1], xs4);
-        const float exp_val = simd_sum(sub_sum * d) * s_down;
-        total_acc = fma(exp_val, rw, total_acc);
+        lane_acc = fma(sub_sum * d * s_down, rw, lane_acc);
     }
 
+    // Fuse INT8 ffn_down_shexp [n_embd, sh_ff] * shexp_scalar[0] directly into the same reduction!
+    device const char4*  sw4 = (device const char4*)(dense_i8 + p.sh_codes_off + uint64_t(row) * p.sh_ff);
+    device const float4* sx4 = (device const float4*)shexp_act;
+    const uint sh_n4 = p.sh_ff >> 2;
+    float sh_acc = 0.0f;
+    if (sh_n4 == 128u) {
+        sh_acc += dot(float4(sw4[simd_lane]),       sx4[simd_lane]);
+        sh_acc += dot(float4(sw4[simd_lane + 32u]), sx4[simd_lane + 32u]);
+        sh_acc += dot(float4(sw4[simd_lane + 64u]), sx4[simd_lane + 64u]);
+        sh_acc += dot(float4(sw4[simd_lane + 96u]), sx4[simd_lane + 96u]);
+    } else {
+        for (uint j = simd_lane; j < sh_n4; j += 32u) {
+            sh_acc += dot(float4(sw4[j]), sx4[j]);
+        }
+    }
+    const float sh_scale = ((device const float*)(dense_i8 + p.sh_scales_off))[row] * shexp_scalar[0];
+    lane_acc = fma(sh_acc, sh_scale, lane_acc);
+
+    const float total = simd_sum(lane_acc);
     if (simd_lane == 0u) {
-        block_out[row] = total_acc + shared_out[row];
+        block_out[row] = total;
     }
 }

@@ -84,6 +84,20 @@ public:
         std::string& err,
         const TapCapture* taps = nullptr) = 0;
 
+    // Optional zero-copy Unified Memory single-token decode: avoids copying 1 MiB of logits per token.
+    // Returns false with empty `err` if unsupported (caller falls back to `forward_token`).
+    virtual bool forward_token_zerocopy(
+        SessionHandle& session,
+        int32_t token_id,
+        int pos,
+        const float*& out_logits_ptr,
+        StepStats* stats,
+        std::string& err,
+        const TapCapture* taps = nullptr) {
+        (void)session; (void)token_id; (void)pos; (void)out_logits_ptr; (void)stats; (void)err; (void)taps;
+        return false;
+    }
+
     // Batched prompt prefill: processes tokens[0..n-1] starting at pos0; writes final token's logits if non-null.
     // If `taps` is non-null, writes the LAST `min(n_tokens, taps->max_rows)` tokens' taps to `taps->out_taps`.
     // If `visual_spans` is non-null, overrides token embeddings for positions covered by spans (absolute pos).

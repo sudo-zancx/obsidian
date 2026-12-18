@@ -37,6 +37,18 @@ struct MoeParams {
     uint32_t n_embd;
     uint32_t n_ff;
     uint32_t k_experts;
+    uint32_t _pad0;
+};
+
+struct MoeDownShexpParams {
+    uint64_t layer_off;
+    uint64_t blob_bytes;
+    uint64_t sh_codes_off;
+    uint64_t sh_scales_off;
+    uint32_t n_embd;
+    uint32_t n_ff;
+    uint32_t k_experts;
+    uint32_t sh_ff;
 };
 
 struct BatchedMoeParams {
@@ -53,6 +65,49 @@ struct GemvParams {
     uint64_t scales_off;
     uint32_t n_in;
     uint32_t n_out;
+};
+
+struct FusedTwoI8Params {
+    uint64_t codes1_off;
+    uint64_t scales1_off;
+    uint64_t codes2_off;
+    uint64_t scales2_off;
+    uint32_t n_in;
+    uint32_t n_out1;
+    uint32_t n_out2;
+    uint32_t _pad0;
+};
+
+struct FusedThreeI8Params {
+    uint64_t codes1_off;
+    uint64_t scales1_off;
+    uint64_t codes2_off;
+    uint64_t scales2_off;
+    uint64_t codes3_off;
+    uint64_t scales3_off;
+    uint32_t n_in;
+    uint32_t n_out1;
+    uint32_t n_out2;
+    uint32_t n_out3;
+};
+
+struct HcDownInjectParams {
+    uint64_t down_codes_off;
+    uint64_t down_scales_off;
+    uint64_t inject_w_off;
+    uint32_t hcd;
+    uint32_t hc_lr;
+    uint32_t n_inject;
+    float    post_scale;
+};
+
+struct HcUpMixParams {
+    uint64_t codes_off;
+    uint64_t scales_off;
+    uint32_t cols;
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t _pad0;
 };
 
 struct BatchedGemmParams {
@@ -291,9 +346,11 @@ struct FusedShexpParams {
     uint64_t g_scales_off;
     uint64_t u_codes_off;
     uint64_t u_scales_off;
+    uint64_t gate_w_off;
     uint32_t T;
     uint32_t K;
     uint32_t N;
+    uint32_t has_gate;
 };
 
 struct TapCopyParams {
@@ -975,7 +1032,12 @@ public:
             if (!make_pso("gemv_fp8_wide_multi",      pso_gemv_fp8_wm_))  return false;
             if (!make_pso("hc_pre_gated_mix",         pso_hc_mix_))       return false;
             if (!make_pso("hc_gr_write",              pso_hc_write_))     return false;
+            if (!make_pso("hc_down_inject_fused",     pso_hc_down_inj_))  return false;
+            if (!make_pso("hc_up_fused_mix",          pso_hc_up_mix_))    return false;
+            if (!make_pso("hc_write_norm_fused",      pso_hc_write_norm_))return false;
             if (!make_pso("gemv_i8_row",              pso_gemv_i8_))      return false;
+            if (!make_pso("gemv_i8_pair_row",         pso_gemv_i8_pair_)) return false;
+            if (!make_pso("gemv_i8_triple_row",       pso_gemv_i8_tri_))  return false;
             if (!make_pso("gemv_i8_multi",            pso_gemv_i8_m_))    return false;
             if (!make_pso("gemv_i8_wide_multi",       pso_gemv_i8_wm_))   return false;
             if (!make_pso("shexp_gate_up_swiglu_i8",  pso_shexp_fused_))  return false;
@@ -1185,21 +1247,18 @@ public:
                     [enc setBuffer:x   offset:x_off atIndex:1];
                     [enc setBuffer:y   offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemv_i8_, MTLSizeMake((w.n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
-                } else if (rows_t <= 3) {
-                    BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.n_in), uint32_t(w.n_out), 1.0f, 0u};
-                    [enc setBuffer:sec offset:0 atIndex:0];
-                    [enc setBuffer:x   offset:x_off atIndex:1];
-                    [enc setBuffer:y   offset:y_off atIndex:2];
-                    [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemv_i8_m_, MTLSizeMake((w.n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+                    dispatch(pso_gemv_i8_, MTLSizeMake((w.n_out + 7) / 8, 1, 1), MTLSizeMake(128, 1, 1));
                 } else if (rows_t <= 8) {
                     BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.n_in), uint32_t(w.n_out), 1.0f, 0u};
                     [enc setBuffer:sec offset:0 atIndex:0];
                     [enc setBuffer:x   offset:x_off atIndex:1];
                     [enc setBuffer:y   offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_i8_t8_, MTLSizeMake((w.n_out + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+                    if (rows_t >= 4 && w.n_out >= 16384) {
+                        dispatch(pso_gemm_i8_t8_, MTLSizeMake((w.n_out + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        dispatch(pso_gemv_i8_m_, MTLSizeMake((w.n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+                    }
                 } else {
                     BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.n_in), uint32_t(w.n_out), 1.0f, 0u};
                     [enc setBuffer:sec offset:0 atIndex:0];
@@ -1225,20 +1284,13 @@ public:
                     [enc setBuffer:y          offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
                     dispatch(pso_gemv_bf16_, MTLSizeMake((n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
-                } else if (rows_t <= 3) {
-                    BatchedGemmParams p{w_off, 0, uint32_t(rows_t), n_in, n_out, 1.0f, 0u};
-                    [enc setBuffer:buf_dense_ offset:0 atIndex:0];
-                    [enc setBuffer:x          offset:x_off atIndex:1];
-                    [enc setBuffer:y          offset:y_off atIndex:2];
-                    [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemv_bf16_m_, MTLSizeMake((n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
                 } else if (rows_t <= 8) {
                     BatchedGemmParams p{w_off, 0, uint32_t(rows_t), n_in, n_out, 1.0f, 0u};
                     [enc setBuffer:buf_dense_ offset:0 atIndex:0];
                     [enc setBuffer:x          offset:x_off atIndex:1];
                     [enc setBuffer:y          offset:y_off atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_bf16_t8_, MTLSizeMake((n_out + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+                    dispatch(pso_gemv_bf16_m_, MTLSizeMake((n_out + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
                 } else {
                     BatchedGemmParams p{w_off, 0, uint32_t(rows_t), n_in, n_out, 1.0f, 0u};
                     [enc setBuffer:buf_dense_ offset:0 atIndex:0];
@@ -1264,20 +1316,17 @@ public:
                     [enc setBuffer:y           offset:0 atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
                     dispatch(pso_gemv_fp8_, MTLSizeMake((w.rows + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
-                } else if (rows_t <= 3) {
-                    BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.cols), uint32_t(w.rows), post_scale, silu};
-                    [enc setBuffer:buf_hc_fp8_ offset:0 atIndex:0];
-                    [enc setBuffer:x           offset:0 atIndex:1];
-                    [enc setBuffer:y           offset:0 atIndex:2];
-                    [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemv_fp8_m_, MTLSizeMake((w.rows + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
                 } else if (rows_t <= 8) {
                     BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.cols), uint32_t(w.rows), post_scale, silu};
                     [enc setBuffer:buf_hc_fp8_ offset:0 atIndex:0];
                     [enc setBuffer:x           offset:0 atIndex:1];
                     [enc setBuffer:y           offset:0 atIndex:2];
                     [enc setBytes:&p length:sizeof(p) atIndex:3];
-                    dispatch(pso_gemm_fp8_t8_, MTLSizeMake((w.rows + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+                    if (rows_t >= 4 && w.rows > 512) {
+                        dispatch(pso_gemm_fp8_t8_, MTLSizeMake((w.rows + 31) / 32, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        dispatch(pso_gemv_fp8_m_, MTLSizeMake((w.rows + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+                    }
                 } else {
                     BatchedGemmParams p{w.codes_section_off, w.scales_section_off, uint32_t(rows_t), uint32_t(w.cols), uint32_t(w.rows), post_scale, silu};
                     [enc setBuffer:buf_hc_fp8_ offset:0 atIndex:0];
@@ -1288,56 +1337,91 @@ public:
                 }
             };
 
+            bool xn_ready = false;
+
             auto enc_gr_read = [&](const DenseTensorView& wn, const Fp8MatrixView& wd,
                                    const Fp8MatrixView& wu, const DenseTensorView* wi) {
                 if (T == 1) {
-                    HcParams hp{wn.section_off, H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.R        offset:0 atIndex:0];
-                    [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                    [enc setBuffer:s.xn       offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_norm_, MTLSizeMake(HC, 1, 1), MTLSizeMake(256, 1, 1));
-                } else {
-                    BatchedHcParams hp{wn.section_off, uint32_t(T), H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.R        offset:0 atIndex:0];
-                    [enc setBuffer:buf_dense_ offset:0 atIndex:1];
-                    [enc setBuffer:s.xn       offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_norm_b_, MTLSizeMake(HC, T, 1), MTLSizeMake(256, 1, 1));
+                    if (!xn_ready) {
+                        HcParams hp{wn.section_off, H, HC, cfg.rms_eps};
+                        [enc setBuffer:s.R        offset:0 atIndex:0];
+                        [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                        [enc setBuffer:s.xn       offset:0 atIndex:2];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                        dispatch(pso_hc_norm_, MTLSizeMake(HC, 1, 1), MTLSizeMake(256, 1, 1));
+                    }
+                    xn_ready = false;
+
+                    const uint32_t n_inj = (wi != nullptr) ? HC : 0u;
+                    HcDownInjectParams dip{
+                        wd.codes_section_off,
+                        wd.scales_section_off,
+                        (wi != nullptr) ? wi->section_off : 0ull,
+                        HCD,
+                        uint32_t(wd.rows),
+                        n_inj,
+                        1.0f / float(HC)
+                    };
+                    [enc setBuffer:buf_hc_fp8_ offset:0 atIndex:0];
+                    [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                    [enc setBuffer:s.xn        offset:0 atIndex:2];
+                    [enc setBuffer:s.hc_lo     offset:0 atIndex:3];
+                    [enc setBuffer:s.inject    offset:0 atIndex:4];
+                    [enc setBytes:&dip length:sizeof(dip) atIndex:5];
+                    dispatch(pso_hc_down_inj_, MTLSizeMake(uint32_t(wd.rows) + n_inj, 1, 1), MTLSizeMake(128, 1, 1));
+
+                    HcUpMixParams ump{wu.codes_section_off, wu.scales_section_off, uint32_t(wu.cols), H, HC, 0u};
+                    [enc setBuffer:buf_hc_fp8_ offset:0 atIndex:0];
+                    [enc setBuffer:s.hc_lo     offset:0 atIndex:1];
+                    [enc setBuffer:s.xn        offset:0 atIndex:2];
+                    [enc setBuffer:s.mixed     offset:0 atIndex:3];
+                    [enc setBytes:&ump length:sizeof(ump) atIndex:4];
+                    dispatch(pso_hc_up_mix_, MTLSizeMake((H + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1));
+                    return;
                 }
+
+                BatchedHcParams hp{wn.section_off, uint32_t(T), H, HC, cfg.rms_eps};
+                [enc setBuffer:s.R        offset:0 atIndex:0];
+                [enc setBuffer:buf_dense_ offset:0 atIndex:1];
+                [enc setBuffer:s.xn       offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                dispatch(pso_hc_norm_b_, MTLSizeMake(HC, T, 1), MTLSizeMake(256, 1, 1));
 
                 enc_gemm_fp8(wd, s.xn, s.hc_lo, 1.0f / float(HC), 1u, T);
                 enc_gemm_fp8(wu, s.hc_lo, s.hc_gate, 1.0f, 0u, T);
 
-                if (T == 1) {
-                    HcParams hp{wn.section_off, H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.xn      offset:0 atIndex:0];
-                    [enc setBuffer:s.hc_gate offset:0 atIndex:1];
-                    [enc setBuffer:s.mixed   offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_mix_, MTLSizeMake(H / 256, 1, 1), MTLSizeMake(256, 1, 1));
-                } else {
-                    BatchedHcParams hp{wn.section_off, uint32_t(T), H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.xn      offset:0 atIndex:0];
-                    [enc setBuffer:s.hc_gate offset:0 atIndex:1];
-                    [enc setBuffer:s.mixed   offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_mix_b_, MTLSizeMake(H / 256, T, 1), MTLSizeMake(256, 1, 1));
-                }
+                [enc setBuffer:s.xn      offset:0 atIndex:0];
+                [enc setBuffer:s.hc_gate offset:0 atIndex:1];
+                [enc setBuffer:s.mixed   offset:0 atIndex:2];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                dispatch(pso_hc_mix_b_, MTLSizeMake(H / 256, T, 1), MTLSizeMake(256, 1, 1));
 
                 if (wi != nullptr) {
                     enc_gemm_bf16(wi->section_off, HCD, HC, s.xn, 0, s.inject, 0, T);
                 }
             };
 
-            auto enc_gr_write = [&]() {
+            auto enc_gr_write = [&](const DenseTensorView* next_norm = nullptr) {
                 if (T == 1) {
-                    HcParams hp{0, H, HC, cfg.rms_eps};
-                    [enc setBuffer:s.R         offset:0 atIndex:0];
-                    [enc setBuffer:s.block_out offset:0 atIndex:1];
-                    [enc setBuffer:s.inject    offset:0 atIndex:2];
-                    [enc setBytes:&hp length:sizeof(hp) atIndex:3];
-                    dispatch(pso_hc_write_, MTLSizeMake(HCD / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                    if (next_norm != nullptr) {
+                        HcParams hp{next_norm->section_off, H, HC, cfg.rms_eps};
+                        [enc setBuffer:s.R         offset:0 atIndex:0];
+                        [enc setBuffer:s.block_out offset:0 atIndex:1];
+                        [enc setBuffer:s.inject    offset:0 atIndex:2];
+                        [enc setBuffer:buf_dense_  offset:0 atIndex:3];
+                        [enc setBuffer:s.xn        offset:0 atIndex:4];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+                        dispatch(pso_hc_write_norm_, MTLSizeMake(HC, 1, 1), MTLSizeMake(256, 1, 1));
+                        xn_ready = true;
+                    } else {
+                        HcParams hp{0, H, HC, cfg.rms_eps};
+                        [enc setBuffer:s.R         offset:0 atIndex:0];
+                        [enc setBuffer:s.block_out offset:0 atIndex:1];
+                        [enc setBuffer:s.inject    offset:0 atIndex:2];
+                        [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+                        dispatch(pso_hc_write_, MTLSizeMake(HCD / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                        xn_ready = false;
+                    }
                 } else {
                     BatchedHcParams hp{0, uint32_t(T), H, HC, cfg.rms_eps};
                     [enc setBuffer:s.R         offset:0 atIndex:0];
@@ -1345,6 +1429,7 @@ public:
                     [enc setBuffer:s.inject    offset:0 atIndex:2];
                     [enc setBytes:&hp length:sizeof(hp) atIndex:3];
                     dispatch(pso_hc_write_b_, MTLSizeMake(HCD / 256, T, 1), MTLSizeMake(256, 1, 1));
+                    xn_ready = false;
                 }
             };
 
@@ -1456,9 +1541,23 @@ public:
 
                 if (!lw.is_qsa) {
                     const int gi = cfg.gdn_ordinal(l);
-                    // Batched projections via simdgroup_matrix GEMM!
-                    enc_gemm_i8(buf_dense_i8_, lw.attn_qkv,  s.mixed, 0, s.qkv,   0, T);
-                    enc_gemm_i8(buf_dense_i8_, lw.attn_gate, s.mixed, 0, s.z_gdn, 0, T);
+                    // Fused dual INT8 projection (T=1) or batched simdgroup_matrix GEMM (T>1)
+                    if (T == 1 && lw.attn_qkv.n_in == lw.attn_gate.n_in) {
+                        FusedTwoI8Params fp{
+                            lw.attn_qkv.codes_section_off,  lw.attn_qkv.scales_section_off,
+                            lw.attn_gate.codes_section_off, lw.attn_gate.scales_section_off,
+                            uint32_t(lw.attn_qkv.n_in), uint32_t(lw.attn_qkv.n_out), uint32_t(lw.attn_gate.n_out), 0u
+                        };
+                        [enc setBuffer:buf_dense_i8_ offset:0 atIndex:0];
+                        [enc setBuffer:s.mixed       offset:0 atIndex:1];
+                        [enc setBuffer:s.qkv         offset:0 atIndex:2];
+                        [enc setBuffer:s.z_gdn       offset:0 atIndex:3];
+                        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                        dispatch(pso_gemv_i8_pair_, MTLSizeMake((lw.attn_qkv.n_out + lw.attn_gate.n_out + 7) / 8, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        enc_gemm_i8(buf_dense_i8_, lw.attn_qkv,  s.mixed, 0, s.qkv,   0, T);
+                        enc_gemm_i8(buf_dense_i8_, lw.attn_gate, s.mixed, 0, s.z_gdn, 0, T);
+                    }
                     prof_flush(t_gdn_proj);
 
                     if (T == 1) {
@@ -1544,11 +1643,28 @@ public:
                     const int qi = cfg.qsa_ordinal(l);
                     MetalQsaState& qs = s.qsa[qi];
 
-                    // Batched Q/K/V/idx projections via simdgroup_matrix GEMM!
+                    // Fused triple Q/K/V projection (T=1) or batched multi-token GEMV/GEMM (T>1)
                     enc_gemm_bf16(lw.idx_k_proj.section_off, H, uint32_t(cfg.idx_dim), s.mixed, 0, s.idx_raw, 0, T);
-                    enc_gemm_i8(buf_dense_i8_, lw.attn_k, s.mixed, 0, s.k_cur,  0, T);
-                    enc_gemm_i8(buf_dense_i8_, lw.attn_v, s.mixed, 0, s.v_cur,  0, T);
-                    enc_gemm_i8(buf_dense_i8_, lw.attn_q, s.mixed, 0, s.q_full, 0, T);
+                    if (T == 1 && lw.attn_q.n_in == lw.attn_k.n_in && lw.attn_k.n_in == lw.attn_v.n_in) {
+                        FusedThreeI8Params tp{
+                            lw.attn_q.codes_section_off, lw.attn_q.scales_section_off,
+                            lw.attn_k.codes_section_off, lw.attn_k.scales_section_off,
+                            lw.attn_v.codes_section_off, lw.attn_v.scales_section_off,
+                            uint32_t(lw.attn_q.n_in), uint32_t(lw.attn_q.n_out),
+                            uint32_t(lw.attn_k.n_out), uint32_t(lw.attn_v.n_out)
+                        };
+                        [enc setBuffer:buf_dense_i8_ offset:0 atIndex:0];
+                        [enc setBuffer:s.mixed       offset:0 atIndex:1];
+                        [enc setBuffer:s.q_full      offset:0 atIndex:2];
+                        [enc setBuffer:s.k_cur       offset:0 atIndex:3];
+                        [enc setBuffer:s.v_cur       offset:0 atIndex:4];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:5];
+                        dispatch(pso_gemv_i8_tri_, MTLSizeMake((lw.attn_q.n_out + lw.attn_k.n_out + lw.attn_v.n_out + 7) / 8, 1, 1), MTLSizeMake(128, 1, 1));
+                    } else {
+                        enc_gemm_i8(buf_dense_i8_, lw.attn_k, s.mixed, 0, s.k_cur,  0, T);
+                        enc_gemm_i8(buf_dense_i8_, lw.attn_v, s.mixed, 0, s.v_cur,  0, T);
+                        enc_gemm_i8(buf_dense_i8_, lw.attn_q, s.mixed, 0, s.q_full, 0, T);
+                    }
                     prof_flush(t_qsa_proj);
 
                     if (save_replay_inputs) {
@@ -1639,7 +1755,7 @@ public:
                             use_ids = 1u;
                         }
 
-                        if (cfg.n_heads / cfg.n_kv_heads == 8 && n_sel >= 128u) {
+                        if (cfg.n_heads / cfg.n_kv_heads == 8 && n_sel >= 32u) {
                             QsaSplitAttnParams sap{uint32_t(cfg.n_heads), uint32_t(cfg.n_kv_heads), uint32_t(cfg.head_dim),
                                                    n_sel, (qs.kv_fmt == KvFormat::FP16) ? 0u : 2u, use_ids,
                                                    MetalSession::kQsaSplitK,
@@ -1785,7 +1901,7 @@ public:
                     enc_gemm_i8(buf_dense_i8_, lw.attn_output, s.attn_out, 0, s.block_out, 0, T);
                     prof_flush(t_qsa_proj);
                 }
-                enc_gr_write();
+                enc_gr_write(&lw.hc_ffn_norm);
 
                 // Half 2: MoE FFN (Router + Shared Expert + Fused NVFP4 Routed Experts)
                 enc_gr_read(lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up, &lw.hc_ffn_inject);
@@ -1798,35 +1914,52 @@ public:
                 if (T == 1) dispatch(pso_router_,   MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
                 else        dispatch(pso_router_b_, MTLSizeMake(T, 1, 1), MTLSizeMake(32, 1, 1));
 
-                // Shared expert (fused Gate+Up+SwiGLU for T <= 8 -> reads mixed ONCE, 80 fewer dispatches!)
-                if (T <= 8) {
+                // Shared expert:
+                // T == 1: fuse Gate+Up+SwiGLU + scalar gate into ONE dispatch, and fuse Down into nvfp4_moe_down_combine!
+                //         (eliminates 80 dispatches/tok + 40x shexp_out DRAM round-trips!)
+                // T == 2..8: fused Gate+Up+SwiGLU + gemv_i8_multi Down + batched scalar gate
+                if (T == 1) {
                     FusedShexpParams fsp{
                         lw.ffn_gate_shexp.codes_section_off, lw.ffn_gate_shexp.scales_section_off,
                         lw.ffn_up_shexp.codes_section_off,   lw.ffn_up_shexp.scales_section_off,
-                        uint32_t(T), H, uint32_t(cfg.shared_ff)
+                        lw.ffn_gate_inp_shexp.section_off,
+                        1u, H, uint32_t(cfg.shared_ff), 1u
                     };
                     [enc setBuffer:buf_dense_i8_ offset:0 atIndex:0];
                     [enc setBuffer:s.mixed       offset:0 atIndex:1];
                     [enc setBuffer:s.shexp_gate  offset:0 atIndex:2];
                     [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
+                    [enc setBuffer:buf_dense_    offset:0 atIndex:4];
+                    [enc setBuffer:s.shexp_out   offset:0 atIndex:5]; // s.shexp_out[0] holds scalar gate!
+                    dispatch(pso_shexp_fused_, MTLSizeMake(cfg.shared_ff + 1, 1, 1), MTLSizeMake(128, 1, 1));
+                } else if (T <= 8) {
+                    FusedShexpParams fsp{
+                        lw.ffn_gate_shexp.codes_section_off, lw.ffn_gate_shexp.scales_section_off,
+                        lw.ffn_up_shexp.codes_section_off,   lw.ffn_up_shexp.scales_section_off,
+                        0ull,
+                        uint32_t(T), H, uint32_t(cfg.shared_ff), 0u
+                    };
+                    [enc setBuffer:buf_dense_i8_ offset:0 atIndex:0];
+                    [enc setBuffer:s.mixed       offset:0 atIndex:1];
+                    [enc setBuffer:s.shexp_gate  offset:0 atIndex:2];
+                    [enc setBytes:&fsp length:sizeof(fsp) atIndex:3];
+                    [enc setBuffer:buf_dense_    offset:0 atIndex:4];
+                    [enc setBuffer:s.shexp_out   offset:0 atIndex:5];
                     dispatch(pso_shexp_fused_, MTLSizeMake(cfg.shared_ff, 1, 1), MTLSizeMake(128, 1, 1));
+                    enc_gemm_i8(buf_dense_i8_, lw.ffn_down_shexp, s.shexp_gate, 0, s.shexp_out, 0, T);
+                    BatchedSharedGateParams sgp{lw.ffn_gate_inp_shexp.section_off, uint32_t(T), H};
+                    [enc setBuffer:s.mixed     offset:0 atIndex:0];
+                    [enc setBuffer:buf_dense_  offset:0 atIndex:1];
+                    [enc setBuffer:s.shexp_out offset:0 atIndex:2];
+                    [enc setBytes:&sgp length:sizeof(sgp) atIndex:3];
+                    dispatch(pso_shexp_gate_b_, MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1));
                 } else {
                     enc_gemm_i8(buf_dense_i8_, lw.ffn_gate_shexp, s.mixed, 0, s.shexp_gate, 0, T);
                     enc_gemm_i8(buf_dense_i8_, lw.ffn_up_shexp,   s.mixed, 0, s.shexp_up,   0, T);
                     [enc setBuffer:s.shexp_gate offset:0 atIndex:0];
                     [enc setBuffer:s.shexp_up   offset:0 atIndex:1];
                     dispatch(pso_swiglu_b_, MTLSizeMake((T * cfg.shared_ff) / 256, 1, 1), MTLSizeMake(256, 1, 1));
-                }
-                enc_gemm_i8(buf_dense_i8_, lw.ffn_down_shexp, s.shexp_gate, 0, s.shexp_out, 0, T);
-
-                if (T == 1) {
-                    SharedGateParams sgp{lw.ffn_gate_inp_shexp.section_off, H};
-                    [enc setBuffer:s.mixed     offset:0 atIndex:0];
-                    [enc setBuffer:buf_dense_  offset:0 atIndex:1];
-                    [enc setBuffer:s.shexp_out offset:0 atIndex:2];
-                    [enc setBytes:&sgp length:sizeof(sgp) atIndex:3];
-                    dispatch(pso_shexp_gate_, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-                } else {
+                    enc_gemm_i8(buf_dense_i8_, lw.ffn_down_shexp, s.shexp_gate, 0, s.shexp_out, 0, T);
                     BatchedSharedGateParams sgp{lw.ffn_gate_inp_shexp.section_off, uint32_t(T), H};
                     [enc setBuffer:s.mixed     offset:0 atIndex:0];
                     [enc setBuffer:buf_dense_  offset:0 atIndex:1];
@@ -1836,9 +1969,9 @@ public:
                 }
                 prof_flush(t_shexp);
 
-                // Routed NVFP4 experts (single-token fused, small-batch direct, or T>=4 grouped simdgroup_matrix MMA!)
+                // Routed NVFP4 experts (T=1 super-fused with shexp down, T<4 direct, T>=4 grouped!)
                 if (T == 1) {
-                    MoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used)};
+                    MoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used), 0u};
                     [enc setBuffer:buf_experts_ offset:0 atIndex:0];
                     [enc setBuffer:s.mixed      offset:0 atIndex:1];
                     [enc setBuffer:s.top_ids    offset:0 atIndex:2];
@@ -1846,13 +1979,20 @@ public:
                     [enc setBytes:&mp length:sizeof(mp) atIndex:4];
                     dispatch(pso_moe_gu_, MTLSizeMake(cfg.moe_ff / 4, cfg.n_experts_used, 1), MTLSizeMake(128, 1, 1));
 
-                    [enc setBuffer:buf_experts_ offset:0 atIndex:0];
-                    [enc setBuffer:s.ff_act     offset:0 atIndex:1];
-                    [enc setBuffer:s.top_ids    offset:0 atIndex:2];
-                    [enc setBuffer:s.top_w      offset:0 atIndex:3];
-                    [enc setBuffer:s.shexp_out  offset:0 atIndex:4];
-                    [enc setBuffer:s.block_out  offset:0 atIndex:5];
-                    [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                    MoeDownShexpParams mdp{
+                        lw.experts_section_off, lw.expert_blob_bytes,
+                        lw.ffn_down_shexp.codes_section_off, lw.ffn_down_shexp.scales_section_off,
+                        H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used), uint32_t(cfg.shared_ff)
+                    };
+                    [enc setBuffer:buf_experts_  offset:0 atIndex:0];
+                    [enc setBuffer:s.ff_act      offset:0 atIndex:1];
+                    [enc setBuffer:s.top_ids     offset:0 atIndex:2];
+                    [enc setBuffer:s.top_w       offset:0 atIndex:3];
+                    [enc setBuffer:buf_dense_i8_ offset:0 atIndex:4];
+                    [enc setBuffer:s.shexp_gate  offset:0 atIndex:5];
+                    [enc setBuffer:s.shexp_out   offset:0 atIndex:6];
+                    [enc setBuffer:s.block_out   offset:0 atIndex:7];
+                    [enc setBytes:&mdp length:sizeof(mdp) atIndex:8];
                     dispatch(pso_moe_down_, MTLSizeMake(H / 4, 1, 1), MTLSizeMake(128, 1, 1));
                 } else if (T < 4) {
                     BatchedMoeParams mp{lw.experts_section_off, lw.expert_blob_bytes, uint32_t(T), H, uint32_t(cfg.moe_ff), uint32_t(cfg.n_experts_used)};
@@ -1925,7 +2065,15 @@ public:
                 }
                 prof_flush(t_moe);
 
-                enc_gr_write();
+                const DenseTensorView* next_norm = nullptr;
+                if (l + 1 < cfg.n_layers) {
+                    if (l + 1 != cfg.ple_layer) {
+                        next_norm = &model_->layer(l + 1).hc_attn_norm;
+                    }
+                } else if (emit_all_logits || emit_last_logits) {
+                    next_norm = &model_->output_hc_norm;
+                }
+                enc_gr_write(next_norm);
                 prof_flush(t_hc);
             }
 
@@ -1987,6 +2135,25 @@ public:
         if (!forward_batch_internal(s, &token_id, 1, pos, false, out_logits != nullptr, false, out_logits, taps, err)) {
             return false;
         }
+        if (stats) stats->total_ms = ms_since(t0);
+        return true;
+    }
+
+    bool forward_token_zerocopy(
+        SessionHandle& handle,
+        int32_t token_id,
+        int pos,
+        const float*& out_logits_ptr,
+        StepStats* stats,
+        std::string& err,
+        const TapCapture* taps = nullptr) override
+    {
+        const auto t0 = Clock::now();
+        auto& s = static_cast<MetalSession&>(handle);
+        if (!forward_batch_internal(s, &token_id, 1, pos, false, true, false, nullptr, taps, err)) {
+            return false;
+        }
+        out_logits_ptr = static_cast<const float*>(s.logits_buf.contents);
         if (stats) stats->total_ms = ms_since(t0);
         return true;
     }
@@ -2856,7 +3023,12 @@ private:
     id<MTLComputePipelineState> pso_gemv_fp8_wm_ = nil;
     id<MTLComputePipelineState> pso_hc_mix_ = nil;
     id<MTLComputePipelineState> pso_hc_write_ = nil;
+    id<MTLComputePipelineState> pso_hc_down_inj_ = nil;
+    id<MTLComputePipelineState> pso_hc_up_mix_ = nil;
+    id<MTLComputePipelineState> pso_hc_write_norm_ = nil;
     id<MTLComputePipelineState> pso_gemv_i8_ = nil;
+    id<MTLComputePipelineState> pso_gemv_i8_pair_ = nil;
+    id<MTLComputePipelineState> pso_gemv_i8_tri_ = nil;
     id<MTLComputePipelineState> pso_gemv_i8_m_ = nil;
     id<MTLComputePipelineState> pso_gemv_i8_wm_ = nil;
     id<MTLComputePipelineState> pso_shexp_fused_ = nil;
