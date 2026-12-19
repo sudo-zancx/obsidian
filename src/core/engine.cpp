@@ -442,6 +442,7 @@ bool ObsidianEngine::encode_audio(
 
     if (ok && audio_.has_sidebranch()) {
         audio_.apply_sidebranch(ac_feats, out.n_tokens, out.embeddings);
+        out.n_tokens = static_cast<int>(out.embeddings.size() / 2048u);
     }
 
     lk.lock();

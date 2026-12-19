@@ -389,135 +389,224 @@ bool AudioEncoder::compute_whisper_mel(
     out_n_tokens = std::max(1, (n_enc + cfg_.stack_factor - 1) / cfg_.stack_factor);
 
     if (want_ac) {
-        out_acoustic_261->assign(static_cast<size_t>(out_n_tokens) * 261u, 0.0f);
+        // Pack 268 clip-level floats: [0..255] clip_spec (128 mean + 128 std) + [256..267] 12 physical prosody scalars
+        out_acoustic_261->assign(268u, 0.0f);
+        float* dst = out_acoustic_261->data();
+
+        // 1. Clip-level raw_scaled [128, real_frames] mean, std, and mean frame-to-frame L1 mel flux
+        std::vector<float> raw_scaled(static_cast<size_t>(128) * static_cast<size_t>(real_frames), -1.5f);
+        const float inv_rf = 1.0f / static_cast<float>(std::max(1, real_frames));
+        double flux_acc = 0.0;
+        for (int m = 0; m < 128; ++m) {
+            const float* rl_row = raw_log_active.data() + static_cast<size_t>(m) * static_cast<size_t>(active_frames);
+            float* rs_row = raw_scaled.data() + static_cast<size_t>(m) * static_cast<size_t>(real_frames);
+            double mu = 0.0;
+            for (int f = 0; f < real_frames; ++f) {
+                float sc = (rl_row[f] + 4.0f) * 0.25f;
+                if (sc < -1.5f) sc = -1.5f;
+                if (sc > 2.0f) sc = 2.0f;
+                rs_row[f] = sc;
+                mu += static_cast<double>(sc);
+                if (f > 0) flux_acc += std::fabs(static_cast<double>(sc) - static_cast<double>(rs_row[f - 1]));
+            }
+            const float muf = static_cast<float>(mu * static_cast<double>(inv_rf));
+            double var = 0.0;
+            for (int f = 0; f < real_frames; ++f) {
+                const double d = static_cast<double>(rs_row[f]) - static_cast<double>(muf);
+                var += d * d;
+            }
+            float sd = static_cast<float>(std::sqrt(var * static_cast<double>(inv_rf))) * 0.5f;
+            if (sd > 2.0f) sd = 2.0f;
+            dst[m] = muf;
+            dst[128 + m] = sd;
+        }
+        const float mel_flux = (real_frames > 1)
+            ? static_cast<float>(flux_acc / (128.0 * static_cast<double>(real_frames - 1)))
+            : 0.0f;
+
+        // 2. Per-token autocorrelation F0, ZCR, and spectral centroid
+        std::vector<float> voiced_f0s;
+        voiced_f0s.reserve(static_cast<size_t>(out_n_tokens));
+        double zcr_sum = 0.0;
+        double cent_sum = 0.0;
+
         for (int t = 0; t < out_n_tokens; ++t) {
-            float* dst = out_acoustic_261->data() + static_cast<size_t>(t) * 261u;
             int f0 = std::min(real_frames - 1, t * 16);
             int f1 = std::min(real_frames, (t + 1) * 16);
             if (f1 <= f0) f1 = f0 + 1;
-            const float inv_fn = 1.0f / static_cast<float>(f1 - f0);
-
-            double p_sum = 0.0;
-            double p_num = 0.0;
+            const double inv_fn = 1.0 / static_cast<double>(f1 - f0);
+            double p_sum = 0.0, p_num = 0.0;
             for (int m = 0; m < 128; ++m) {
-                const float* rl_row = raw_log_active.data() + static_cast<size_t>(m) * static_cast<size_t>(active_frames);
                 const float* ml_row = mel_lin_active.data() + static_cast<size_t>(m) * static_cast<size_t>(active_frames);
-                float mu = 0.0f;
                 double mp = 0.0;
-                for (int f = f0; f < f1; ++f) {
-                    float sc = (rl_row[f] + 4.0f) * 0.25f;
-                    if (sc < -1.5f) sc = -1.5f;
-                    if (sc > 2.0f) sc = 2.0f;
-                    mu += sc;
-                    mp += static_cast<double>(ml_row[f]);
-                }
-                mu *= inv_fn;
-                float var = 0.0f;
-                for (int f = f0; f < f1; ++f) {
-                    float sc = (rl_row[f] + 4.0f) * 0.25f;
-                    if (sc < -1.5f) sc = -1.5f;
-                    if (sc > 2.0f) sc = 2.0f;
-                    float d = sc - mu;
-                    var += d * d;
-                }
-                float sd = std::sqrt(var * inv_fn) * 0.5f;
-                if (sd > 2.0f) sd = 2.0f;
-                dst[m] = mu;
-                dst[128 + m] = sd;
-                double m_pow = mp * static_cast<double>(inv_fn);
-                p_sum += m_pow;
-                p_num += m_pow * (static_cast<double>(m) / 127.0);
+                for (int f = f0; f < f1; ++f) mp += static_cast<double>(ml_row[f]);
+                mp *= inv_fn;
+                p_sum += mp;
+                p_num += mp * (static_cast<double>(m) / 127.0);
             }
+            cent_sum += (p_sum > 1e-8) ? (p_num / p_sum) : 0.0;
 
-            // Raw 160ms PCM segment (2560 samples)
             const size_t s0 = std::min(s_len - 1u, static_cast<size_t>(t) * 2560u);
             const size_t s1 = std::min(s_len, static_cast<size_t>(t + 1) * 2560u);
             const size_t sn = (s1 > s0) ? (s1 - s0) : 0u;
-            double e_sq = 0.0;
-            double mean_x = 0.0;
-            int zc = 0;
-            for (size_t i = 0; i < sn; ++i) {
-                const float v = s_ptr[s0 + i];
-                e_sq += static_cast<double>(v) * static_cast<double>(v);
-                mean_x += static_cast<double>(v);
-                if (i + 1 < sn && (v * s_ptr[s0 + i + 1]) < 0.0f) ++zc;
-            }
-            const double rms = (sn > 0) ? std::sqrt(e_sq / static_cast<double>(sn)) : 0.0;
-            float log_rms = static_cast<float>((std::log10(rms + 1e-9) + 4.0) * 0.25);
-            if (log_rms < -1.5f) log_rms = -1.5f;
-            if (log_rms > 1.0f) log_rms = 1.0f;
-            const float zcr = (rms > 1e-4 && sn > 1) ? static_cast<float>(zc) / static_cast<float>(sn - 1) : 0.0f;
-            const float centroid = (p_sum > 1e-8) ? static_cast<float>(p_num / p_sum) : 0.0f;
-
-            // Fast exact autocorrelation F0 estimator (66.7 Hz - 400 Hz, matches Python bit-for-bit!)
-            float f0_norm = 0.0f, voiced = 0.0f;
-            if (sn >= 320) {
-                const float mu_x = static_cast<float>(mean_x / static_cast<double>(sn));
-                std::vector<float> xv(sn);
-                std::vector<double> cs(sn + 1u, 0.0);
+            if (sn >= 16) {
+                double e_sq = 0.0, mean_x = 0.0;
+                int zc = 0;
                 for (size_t i = 0; i < sn; ++i) {
-                    xv[i] = s_ptr[s0 + i] - mu_x;
-                    cs[i + 1u] = cs[i] + static_cast<double>(xv[i]) * static_cast<double>(xv[i]);
+                    const float v = s_ptr[s0 + i];
+                    e_sq += static_cast<double>(v) * static_cast<double>(v);
+                    mean_x += static_cast<double>(v);
+                    if (i + 1 < sn && (v * s_ptr[s0 + i + 1]) < 0.0f) ++zc;
                 }
-                const double x_rms = std::sqrt(cs[sn] / static_cast<double>(sn));
-                const int max_lag = std::min(240, static_cast<int>(sn) - 33);
-                if (x_rms >= 0.003 && max_lag >= 40) {
-                    const int n_lags = max_lag - 40 + 1;
-                    std::vector<float> r_arr(static_cast<size_t>(n_lags), 0.0f);
-                    float gmax = -1.0f;
-                    int best_i = 0;
-                    for (int li = 0; li < n_lags; ++li) {
-                        const int lag = 40 + li;
-                        const size_t mlen = sn - static_cast<size_t>(lag);
-                        double dot = 0.0;
-                        const float* a = xv.data();
-                        const float* b = xv.data() + lag;
-                        for (size_t i = 0; i < mlen; ++i) dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-                        const double ea = cs[mlen];
-                        const double eb = cs[sn] - cs[static_cast<size_t>(lag)];
-                        const double den = std::sqrt(std::max(1e-12, ea * eb));
-                        const float rv = static_cast<float>(dot / den);
-                        r_arr[static_cast<size_t>(li)] = rv;
-                        if (rv > gmax) { gmax = rv; best_i = li; }
+                const double rms = std::sqrt(e_sq / static_cast<double>(sn));
+                if (rms > 1e-4 && sn > 1) zcr_sum += static_cast<double>(zc) / static_cast<double>(sn - 1);
+
+                if (sn >= 320) {
+                    const float mu_x = static_cast<float>(mean_x / static_cast<double>(sn));
+                    std::vector<float> xv(sn);
+                    std::vector<double> cs(sn + 1u, 0.0);
+                    for (size_t i = 0; i < sn; ++i) {
+                        xv[i] = s_ptr[s0 + i] - mu_x;
+                        cs[i + 1u] = cs[i] + static_cast<double>(xv[i]) * static_cast<double>(xv[i]);
                     }
-                    if (gmax >= 0.45f) {
-                        const float thresh = std::max(0.45f, 0.88f * gmax);
-                        for (int idx = 1; idx < best_i; ++idx) {
-                            if (r_arr[static_cast<size_t>(idx)] >= thresh &&
-                                r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx - 1)] &&
-                                r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx + 1)]) {
-                                best_i = idx;
-                                break;
-                            }
+                    const double x_rms = std::sqrt(cs[sn] / static_cast<double>(sn));
+                    const int max_lag = std::min(240, static_cast<int>(sn) - 33);
+                    if (x_rms >= 0.003 && max_lag >= 40) {
+                        const int n_lags = max_lag - 40 + 1;
+                        std::vector<float> r_arr(static_cast<size_t>(n_lags), 0.0f);
+                        float gmax = -1.0f;
+                        int best_i = 0;
+                        for (int li = 0; li < n_lags; ++li) {
+                            const int lag = 40 + li;
+                            const size_t mlen = sn - static_cast<size_t>(lag);
+                            double dot = 0.0;
+                            const float* a = xv.data();
+                            const float* b = xv.data() + lag;
+                            for (size_t i = 0; i < mlen; ++i) dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+                            const double ea = cs[mlen];
+                            const double eb = cs[sn] - cs[static_cast<size_t>(lag)];
+                            const double den = std::sqrt(std::max(1e-12, ea * eb));
+                            const float rv = static_cast<float>(dot / den);
+                            r_arr[static_cast<size_t>(li)] = rv;
+                            if (rv > gmax) { gmax = rv; best_i = li; }
                         }
-                        const int best_lag = 40 + best_i;
-                        const float f0_hz = 16000.0f / static_cast<float>(best_lag);
-                        f0_norm = std::min(1.0f, f0_hz / 400.0f);
-                        voiced = std::min(1.0f, std::max(0.0f, r_arr[static_cast<size_t>(best_i)]));
+                        if (gmax >= 0.45f) {
+                            const float thresh = std::max(0.45f, 0.88f * gmax);
+                            for (int idx = 1; idx < best_i; ++idx) {
+                                if (r_arr[static_cast<size_t>(idx)] >= thresh &&
+                                    r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx - 1)] &&
+                                    r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx + 1)]) {
+                                    best_i = idx;
+                                    break;
+                                }
+                            }
+                            const int best_lag = 40 + best_i;
+                            const float f0_hz = 16000.0f / static_cast<float>(best_lag);
+                            voiced_f0s.push_back(std::min(1.0f, f0_hz / 400.0f));
+                        }
                     }
                 }
             }
-
-            dst[256] = log_rms;
-            dst[257] = zcr;
-            dst[258] = centroid;
-            dst[259] = f0_norm;
-            dst[260] = voiced;
         }
+
+        float med_f0 = 0.0f, p25_f0 = 0.0f, p75_f0 = 0.0f;
+        if (!voiced_f0s.empty()) {
+            std::sort(voiced_f0s.begin(), voiced_f0s.end());
+            const size_t nv = voiced_f0s.size();
+            med_f0 = voiced_f0s[nv / 2u];
+            p25_f0 = voiced_f0s[nv / 4u];
+            p75_f0 = voiced_f0s[(3u * nv) / 4u];
+        }
+        const float voiced_frac = static_cast<float>(voiced_f0s.size()) / static_cast<float>(std::max(1, out_n_tokens));
+
+        // 3. Clip envelope stats (syllable-onset rate, log_rms, env_cv, active_ratio)
+        const int env_hop = 160;
+        const size_t env_len = std::max<size_t>(s_len, 400u);
+        const int env_nf = std::max(1, (static_cast<int>(env_len) - 400) / env_hop + 1);
+        std::vector<double> env_cs(env_len + 1u, 0.0);
+        for (size_t i = 0; i < env_len; ++i) {
+            const double v = (i < s_len) ? static_cast<double>(s_ptr[i]) : 0.0;
+            env_cs[i + 1u] = env_cs[i] + v * v;
+        }
+        std::vector<double> env(static_cast<size_t>(env_nf), 0.0);
+        for (int f = 0; f < env_nf; ++f) {
+            const size_t st = static_cast<size_t>(f) * static_cast<size_t>(env_hop);
+            const size_t en = std::min(env_len, st + 400u);
+            env[static_cast<size_t>(f)] = std::sqrt(std::max(0.0, (env_cs[en] - env_cs[st]) / 400.0));
+        }
+        std::vector<double> sm(static_cast<size_t>(env_nf), 0.0);
+        double mean_e = 0.0;
+        for (int i = 0; i < env_nf; ++i) {
+            const int a = std::max(0, i - 2);
+            const int b = std::min(env_nf, i + 3);
+            double acc = 0.0;
+            for (int j = a; j < b; ++j) acc += env[static_cast<size_t>(j)];
+            sm[static_cast<size_t>(i)] = acc / static_cast<double>(b - a);
+            mean_e += sm[static_cast<size_t>(i)];
+        }
+        mean_e /= static_cast<double>(env_nf);
+
+        int active_f = 0;
+        const double act_thr = std::max(0.005, 0.15 * mean_e);
+        double e_var = 0.0;
+        for (int i = 0; i < env_nf; ++i) {
+            if (sm[static_cast<size_t>(i)] > act_thr) ++active_f;
+            const double d = sm[static_cast<size_t>(i)] - mean_e;
+            e_var += d * d;
+        }
+        const float active_ratio = static_cast<float>(active_f) / static_cast<float>(std::max(1, env_nf));
+        const double active_s = std::max(0.25, static_cast<double>(active_f) * 0.01);
+        int peaks = 0;
+        int last_p = -20;
+        const double thr_p = std::max(0.008, 0.45 * mean_e);
+        const double prom_thr = 0.12 * mean_e;
+        for (int i = 2; i < env_nf - 2; ++i) {
+            const double cur = sm[static_cast<size_t>(i)];
+            if (cur > thr_p && cur >= sm[static_cast<size_t>(i - 1)] && cur >= sm[static_cast<size_t>(i + 1)] && (i - last_p) >= 8) {
+                double lo = cur;
+                for (int j = std::max(0, i - 6); j < i; ++j) lo = std::min(lo, sm[static_cast<size_t>(j)]);
+                for (int j = i + 1; j < std::min(env_nf, i + 7); ++j) lo = std::min(lo, sm[static_cast<size_t>(j)]);
+                if (cur - lo > prom_thr) {
+                    ++peaks;
+                    last_p = i;
+                }
+            }
+        }
+        const float syll_rate_norm = std::min(1.5f, static_cast<float>((static_cast<double>(peaks) / active_s) / 10.0));
+        float clip_log_rms = static_cast<float>((std::log10(mean_e + 1e-9) + 4.0) * 0.25);
+        if (clip_log_rms < -1.5f) clip_log_rms = -1.5f;
+        if (clip_log_rms > 1.0f) clip_log_rms = 1.0f;
+        const float clip_env_cv = std::min(2.0f, static_cast<float>(std::sqrt(e_var / static_cast<double>(env_nf)) / std::max(1e-6, mean_e)));
+        const float mean_zcr = static_cast<float>(zcr_sum / static_cast<double>(std::max(1, out_n_tokens)));
+        const float mean_cent = static_cast<float>(cent_sum / static_cast<double>(std::max(1, out_n_tokens)));
+        const float dur_norm = std::min(1.0f, static_cast<float>(s_len) / 160000.0f);
+        const float mel_flux_norm = std::min(2.0f, mel_flux * 4.0f);
+
+        dst[256] = med_f0;
+        dst[257] = p25_f0;
+        dst[258] = p75_f0;
+        dst[259] = syll_rate_norm;
+        dst[260] = clip_log_rms;
+        dst[261] = clip_env_cv;
+        dst[262] = voiced_frac;
+        dst[263] = mean_zcr;
+        dst[264] = mean_cent;
+        dst[265] = active_ratio;
+        dst[266] = dur_norm;
+        dst[267] = mel_flux_norm;
     }
     return true;
 }
 
 bool AudioEncoder::try_load_sidebranch(const std::string& gguf_path) {
     sb_loaded_ = false;
-    // Search sidecar paths next to the audio GGUF
     std::string dir = ".";
     size_t slash = gguf_path.find_last_of("/\\");
     if (slash != std::string::npos) dir = gguf_path.substr(0, slash);
     std::vector<std::string> cands = {
-        gguf_path + ".sidebranch.safetensors",
-        dir + "/acoustic_sidebranch_v4.safetensors",
-        dir + "/acoustic_sidebranch.safetensors",
+        gguf_path + ".prosody_v6.safetensors",
+        dir + "/prosody_tokens_v6.safetensors",
+        dir + "/prosody_tokens.safetensors",
     };
     std::string sb_path;
     for (const auto& c : cands) {
@@ -554,87 +643,91 @@ bool AudioEncoder::try_load_sidebranch(const std::string& gguf_path) {
         return static_cast<bool>(ifs);
     };
 
-    if (!read_f32_tensor("norm.weight",  261u, sb_norm_w_) ||
-        !read_f32_tensor("norm.bias",    261u, sb_norm_b_) ||
-        !read_f32_tensor("conv1.weight", 512u * 261u * 3u, sb_conv1_w_) ||
-        !read_f32_tensor("conv1.bias",   512u, sb_conv1_b_) ||
-        !read_f32_tensor("norm2.weight", 512u, sb_norm2_w_) ||
-        !read_f32_tensor("norm2.bias",   512u, sb_norm2_b_) ||
-        !read_f32_tensor("fc2.weight",   2048u * 512u, sb_fc2_w_) ||
-        !read_f32_tensor("fc2.bias",     2048u, sb_fc2_b_)) {
-        std::fprintf(stderr, "[obsidian-audio] WARN: sidebranch %s missing/mismatched tensors\n", sb_path.c_str());
+    if (!read_f32_tensor("spec_norm.weight", 256u, sb_spec_norm_w_) ||
+        !read_f32_tensor("spec_norm.bias",   256u, sb_spec_norm_b_) ||
+        !read_f32_tensor("spec_fc1.weight",  256u * 256u, sb_spec_fc1_w_) ||
+        !read_f32_tensor("spec_fc1.bias",    256u, sb_spec_fc1_b_) ||
+        !read_f32_tensor("pros_fc1.weight",  256u * 12u, sb_pros_fc1_w_) ||
+        !read_f32_tensor("pros_fc1.bias",    256u, sb_pros_fc1_b_) ||
+        !read_f32_tensor("pros_fc2.weight",  256u * 256u, sb_pros_fc2_w_) ||
+        !read_f32_tensor("pros_fc2.bias",    256u, sb_pros_fc2_b_) ||
+        !read_f32_tensor("fuse_norm.weight", 512u, sb_fuse_norm_w_) ||
+        !read_f32_tensor("fuse_norm.bias",   512u, sb_fuse_norm_b_) ||
+        !read_f32_tensor("out_proj.weight",  8192u * 512u, sb_out_proj_w_) ||
+        !read_f32_tensor("out_proj.bias",    8192u, sb_out_proj_b_)) {
+        std::fprintf(stderr, "[obsidian-audio] WARN: %s missing/mismatched v6 prosody tensors\n", sb_path.c_str());
         return false;
     }
     sb_loaded_ = true;
-    std::printf("[obsidian-audio] Residual Acoustic Side-Branch active (%s, 261->512(k=3)->2048)\n", sb_path.c_str());
+    std::printf("[obsidian-audio] Dedicated 4-Token Acoustic-Prosody Encoder v6 active (%s, +4 native tokens)\n", sb_path.c_str());
     std::fflush(stdout);
     return true;
 }
 
 void AudioEncoder::apply_sidebranch(
-    const std::vector<float>& acoustic_261,
+    const std::vector<float>& acoustic_268,
     int n_tokens,
     std::vector<float>& inout_embeddings) const
 {
-    if (!sb_loaded_ || n_tokens <= 0) return;
-    if (acoustic_261.size() < static_cast<size_t>(n_tokens) * 261u) return;
+    if (!sb_loaded_ || n_tokens <= 0 || acoustic_268.size() < 268u) return;
     if (inout_embeddings.size() < static_cast<size_t>(n_tokens) * 2048u) return;
-    static const float sb_scale = []() {
-        const char* e = std::getenv("OBSIDIAN_AUDIO_SB_SCALE");
-        return e ? std::strtof(e, nullptr) : 0.68f;
-    }();
-    if (sb_scale == 0.0f) return;
 
-    // 1. LayerNorm(261, eps=1e-5)
-    std::vector<float> x1(static_cast<size_t>(n_tokens) * 261u);
-    for (int t = 0; t < n_tokens; ++t) {
-        const float* src = acoustic_261.data() + static_cast<size_t>(t) * 261u;
-        float* dst = x1.data() + static_cast<size_t>(t) * 261u;
-        float mu = 0.0f;
-        for (int i = 0; i < 261; ++i) mu += src[i];
-        mu /= 261.0f;
-        float var = 0.0f;
-        for (int i = 0; i < 261; ++i) { float d = src[i] - mu; var += d * d; }
-        const float inv = 1.0f / std::sqrt(var / 261.0f + 1e-5f);
-        for (int i = 0; i < 261; ++i) dst[i] = (src[i] - mu) * inv * sb_norm_w_[static_cast<size_t>(i)] + sb_norm_b_[static_cast<size_t>(i)];
+    // Stream A: LayerNorm(256, eps=1e-5) -> Linear(256->256) -> SiLU
+    float sn[256];
+    float mu = 0.0f;
+    for (int i = 0; i < 256; ++i) mu += acoustic_268[static_cast<size_t>(i)];
+    mu /= 256.0f;
+    float var = 0.0f;
+    for (int i = 0; i < 256; ++i) { float d = acoustic_268[static_cast<size_t>(i)] - mu; var += d * d; }
+    const float inv_s = 1.0f / std::sqrt(var / 256.0f + 1e-5f);
+    for (int i = 0; i < 256; ++i) {
+        sn[i] = (acoustic_268[static_cast<size_t>(i)] - mu) * inv_s * sb_spec_norm_w_[static_cast<size_t>(i)] + sb_spec_norm_b_[static_cast<size_t>(i)];
     }
 
-    // 2. Conv1d(261 -> 512, k=3, pad=1) + SiLU + LayerNorm(512, eps=1e-5)
-    std::vector<float> h(static_cast<size_t>(n_tokens) * 512u, 0.0f);
-    for (int t = 0; t < n_tokens; ++t) {
-        float* h_t = h.data() + static_cast<size_t>(t) * 512u;
-        const float* xm1 = (t > 0) ? (x1.data() + static_cast<size_t>(t - 1) * 261u) : nullptr;
-        const float* x0  = x1.data() + static_cast<size_t>(t) * 261u;
-        const float* xp1 = (t + 1 < n_tokens) ? (x1.data() + static_cast<size_t>(t + 1) * 261u) : nullptr;
-        for (int oc = 0; oc < 512; ++oc) {
-            const float* w = sb_conv1_w_.data() + static_cast<size_t>(oc) * (261u * 3u);
-            float acc = sb_conv1_b_[static_cast<size_t>(oc)];
-            for (int ic = 0; ic < 261; ++ic) {
-                const float* w_ic = w + static_cast<size_t>(ic) * 3u;
-                if (xm1) acc += xm1[ic] * w_ic[0];
-                acc += x0[ic] * w_ic[1];
-                if (xp1) acc += xp1[ic] * w_ic[2];
-            }
-            // SiLU
-            h_t[oc] = acc / (1.0f + std::exp(-acc));
-        }
-        // LayerNorm(512, eps=1e-5)
-        float mu = 0.0f;
-        for (int i = 0; i < 512; ++i) mu += h_t[i];
-        mu /= 512.0f;
-        float var = 0.0f;
-        for (int i = 0; i < 512; ++i) { float d = h_t[i] - mu; var += d * d; }
-        const float inv = 1.0f / std::sqrt(var / 512.0f + 1e-5f);
-        for (int i = 0; i < 512; ++i) h_t[i] = (h_t[i] - mu) * inv * sb_norm2_w_[static_cast<size_t>(i)] + sb_norm2_b_[static_cast<size_t>(i)];
+    float h[512];
+    for (int oc = 0; oc < 256; ++oc) {
+        const float* w = sb_spec_fc1_w_.data() + static_cast<size_t>(oc) * 256u;
+        float acc = sb_spec_fc1_b_[static_cast<size_t>(oc)];
+        for (int ic = 0; ic < 256; ++ic) acc += sn[ic] * w[ic];
+        h[oc] = acc / (1.0f + std::exp(-acc));
+    }
 
-        // 3. Linear(512 -> 2048) added directly to Ultravox embedding!
-        float* emb_t = inout_embeddings.data() + static_cast<size_t>(t) * 2048u;
-        for (int od = 0; od < 2048; ++od) {
-            const float* w = sb_fc2_w_.data() + static_cast<size_t>(od) * 512u;
-            float acc = sb_fc2_b_[static_cast<size_t>(od)];
-            for (int i = 0; i < 512; ++i) acc += h_t[i] * w[i];
-            emb_t[od] += acc * sb_scale;
-        }
+    // Stream B: Linear(12->256) -> SiLU -> Linear(256->256) -> SiLU
+    const float* pros = acoustic_268.data() + 256u;
+    float p1[256];
+    for (int oc = 0; oc < 256; ++oc) {
+        const float* w = sb_pros_fc1_w_.data() + static_cast<size_t>(oc) * 12u;
+        float acc = sb_pros_fc1_b_[static_cast<size_t>(oc)];
+        for (int ic = 0; ic < 12; ++ic) acc += pros[ic] * w[ic];
+        p1[oc] = acc / (1.0f + std::exp(-acc));
+    }
+    for (int oc = 0; oc < 256; ++oc) {
+        const float* w = sb_pros_fc2_w_.data() + static_cast<size_t>(oc) * 256u;
+        float acc = sb_pros_fc2_b_[static_cast<size_t>(oc)];
+        for (int ic = 0; ic < 256; ++ic) acc += p1[ic] * w[ic];
+        h[256 + oc] = acc / (1.0f + std::exp(-acc));
+    }
+
+    // Fuse LayerNorm(512, eps=1e-5)
+    float hmu = 0.0f;
+    for (int i = 0; i < 512; ++i) hmu += h[i];
+    hmu /= 512.0f;
+    float hvar = 0.0f;
+    for (int i = 0; i < 512; ++i) { float d = h[i] - hmu; hvar += d * d; }
+    const float hinv = 1.0f / std::sqrt(hvar / 512.0f + 1e-5f);
+    for (int i = 0; i < 512; ++i) {
+        h[i] = (h[i] - hmu) * hinv * sb_fuse_norm_w_[static_cast<size_t>(i)] + sb_fuse_norm_b_[static_cast<size_t>(i)];
+    }
+
+    // Append 4 dedicated uncontested native audio tokens [4, 2048] right after untouched Ultravox speech tokens!
+    const size_t base_off = static_cast<size_t>(n_tokens) * 2048u;
+    inout_embeddings.resize(base_off + 8192u);
+    float* out_dst = inout_embeddings.data() + base_off;
+    for (int od = 0; od < 8192; ++od) {
+        const float* w = sb_out_proj_w_.data() + static_cast<size_t>(od) * 512u;
+        float acc = sb_out_proj_b_[static_cast<size_t>(od)];
+        for (int i = 0; i < 512; ++i) acc += h[i] * w[i];
+        out_dst[od] = acc;
     }
 }
 

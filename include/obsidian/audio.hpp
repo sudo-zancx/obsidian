@@ -107,12 +107,17 @@ private:
     void init_mel_tables();
     bool try_load_sidebranch(const std::string& gguf_path);
 
-    // Optional residual acoustic side-branch (261 -> Conv1d(512, k=3) -> SiLU -> LN -> Linear(2048))
+    // Optional v6 Dedicated 4-Token Acoustic-Prosody Encoder (appends 4 uncontested [4, 2048] tokens)
+    // Stream A: LN(256) -> Linear(256->256) -> SiLU
+    // Stream B: Linear(12->256) -> SiLU -> Linear(256->256) -> SiLU
+    // Fuse:     LN(512) -> Linear(512->4*2048)
     bool sb_loaded_ = false;
-    std::vector<float> sb_norm_w_, sb_norm_b_;
-    std::vector<float> sb_conv1_w_, sb_conv1_b_;   // [hidden, in_dim, 3]
-    std::vector<float> sb_norm2_w_, sb_norm2_b_;
-    std::vector<float> sb_fc2_w_, sb_fc2_b_;       // [out_dim, hidden]
+    std::vector<float> sb_spec_norm_w_, sb_spec_norm_b_; // [256]
+    std::vector<float> sb_spec_fc1_w_,  sb_spec_fc1_b_;  // [256, 256]
+    std::vector<float> sb_pros_fc1_w_,  sb_pros_fc1_b_;  // [256, 12]
+    std::vector<float> sb_pros_fc2_w_,  sb_pros_fc2_b_;  // [256, 256]
+    std::vector<float> sb_fuse_norm_w_, sb_fuse_norm_b_; // [512]
+    std::vector<float> sb_out_proj_w_,  sb_out_proj_b_;  // [8192, 512]
 };
 
 // Fast in-memory WAV (PCM16/24/32/F32) or raw PCM16 decoder + ffmpeg fallback for mp3/m4a/ogg/webm
