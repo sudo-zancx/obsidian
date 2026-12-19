@@ -75,7 +75,14 @@ public:
         size_t n_samples,
         std::vector<float>& out_mel_128x3000,
         int& out_real_frames,
-        int& out_n_tokens) const;
+        int& out_n_tokens,
+        std::vector<float>* out_acoustic_261 = nullptr) const;
+
+    bool has_sidebranch() const { return sb_loaded_; }
+    void apply_sidebranch(
+        const std::vector<float>& acoustic_261,
+        int n_tokens,
+        std::vector<float>& inout_embeddings) const;
 
 private:
     bool loaded_ = false;
@@ -98,6 +105,14 @@ private:
     std::vector<float> dft_sin_;    // [201 * 400]
 
     void init_mel_tables();
+    bool try_load_sidebranch(const std::string& gguf_path);
+
+    // Optional residual acoustic side-branch (261 -> Conv1d(512, k=3) -> SiLU -> LN -> Linear(2048))
+    bool sb_loaded_ = false;
+    std::vector<float> sb_norm_w_, sb_norm_b_;
+    std::vector<float> sb_conv1_w_, sb_conv1_b_;   // [hidden, in_dim, 3]
+    std::vector<float> sb_norm2_w_, sb_norm2_b_;
+    std::vector<float> sb_fc2_w_, sb_fc2_b_;       // [out_dim, hidden]
 };
 
 // Fast in-memory WAV (PCM16/24/32/F32) or raw PCM16 decoder + ffmpeg fallback for mp3/m4a/ogg/webm

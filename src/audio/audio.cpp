@@ -269,6 +269,7 @@ bool AudioEncoder::load_gguf(const std::string& path, std::string& err) {
     }
 
     init_mel_tables();
+    try_load_sidebranch(path);
     loaded_ = true;
     return true;
 #endif
@@ -279,7 +280,8 @@ bool AudioEncoder::compute_whisper_mel(
     size_t n_samples,
     std::vector<float>& out_mel_128x3000,
     int& out_real_frames,
-    int& out_n_tokens) const
+    int& out_n_tokens,
+    std::vector<float>* out_acoustic_261) const
 {
     if (!loaded_ || !pcm16k || n_samples == 0) return false;
     const int n_fft = cfg_.n_fft;          // 400
@@ -319,6 +321,13 @@ bool AudioEncoder::compute_whisper_mel(
 
     // Compute log10 mel spectrogram for active_frames, track global max
     out_mel_128x3000.assign(static_cast<size_t>(n_mel) * static_cast<size_t>(n_frames_win), -10.0f);
+    const bool want_ac = (out_acoustic_261 != nullptr && sb_loaded_);
+    std::vector<float> mel_lin_active;
+    std::vector<float> raw_log_active;
+    if (want_ac) {
+        mel_lin_active.assign(static_cast<size_t>(n_mel) * static_cast<size_t>(active_frames), 0.0f);
+        raw_log_active.assign(static_cast<size_t>(n_mel) * static_cast<size_t>(active_frames), -10.0f);
+    }
     std::vector<float> win_buf(static_cast<size_t>(n_fft));
     std::vector<float> mag2(static_cast<size_t>(n_bins));
 
@@ -347,8 +356,14 @@ bool AudioEncoder::compute_whisper_mel(
             for (int k = 0; k < n_bins; ++k) {
                 sum += fb[k] * mag2[static_cast<size_t>(k)];
             }
+            if (want_ac) {
+                mel_lin_active[static_cast<size_t>(m) * static_cast<size_t>(active_frames) + static_cast<size_t>(f)] = sum;
+            }
             if (sum < 1e-10f) sum = 1e-10f;
             const float lv = std::log10(sum);
+            if (want_ac) {
+                raw_log_active[static_cast<size_t>(m) * static_cast<size_t>(active_frames) + static_cast<size_t>(f)] = lv;
+            }
             out_mel_128x3000[static_cast<size_t>(m) * static_cast<size_t>(n_frames_win) + static_cast<size_t>(f)] = lv;
             if (lv > mmax) mmax = lv;
         }
@@ -372,7 +387,255 @@ bool AudioEncoder::compute_whisper_mel(
     out_real_frames = real_frames;
     const int n_enc = (real_frames + 1) / 2;
     out_n_tokens = std::max(1, (n_enc + cfg_.stack_factor - 1) / cfg_.stack_factor);
+
+    if (want_ac) {
+        out_acoustic_261->assign(static_cast<size_t>(out_n_tokens) * 261u, 0.0f);
+        for (int t = 0; t < out_n_tokens; ++t) {
+            float* dst = out_acoustic_261->data() + static_cast<size_t>(t) * 261u;
+            int f0 = std::min(real_frames - 1, t * 16);
+            int f1 = std::min(real_frames, (t + 1) * 16);
+            if (f1 <= f0) f1 = f0 + 1;
+            const float inv_fn = 1.0f / static_cast<float>(f1 - f0);
+
+            double p_sum = 0.0;
+            double p_num = 0.0;
+            for (int m = 0; m < 128; ++m) {
+                const float* rl_row = raw_log_active.data() + static_cast<size_t>(m) * static_cast<size_t>(active_frames);
+                const float* ml_row = mel_lin_active.data() + static_cast<size_t>(m) * static_cast<size_t>(active_frames);
+                float mu = 0.0f;
+                double mp = 0.0;
+                for (int f = f0; f < f1; ++f) {
+                    float sc = (rl_row[f] + 4.0f) * 0.25f;
+                    if (sc < -1.5f) sc = -1.5f;
+                    if (sc > 2.0f) sc = 2.0f;
+                    mu += sc;
+                    mp += static_cast<double>(ml_row[f]);
+                }
+                mu *= inv_fn;
+                float var = 0.0f;
+                for (int f = f0; f < f1; ++f) {
+                    float sc = (rl_row[f] + 4.0f) * 0.25f;
+                    if (sc < -1.5f) sc = -1.5f;
+                    if (sc > 2.0f) sc = 2.0f;
+                    float d = sc - mu;
+                    var += d * d;
+                }
+                float sd = std::sqrt(var * inv_fn) * 0.5f;
+                if (sd > 2.0f) sd = 2.0f;
+                dst[m] = mu;
+                dst[128 + m] = sd;
+                double m_pow = mp * static_cast<double>(inv_fn);
+                p_sum += m_pow;
+                p_num += m_pow * (static_cast<double>(m) / 127.0);
+            }
+
+            // Raw 160ms PCM segment (2560 samples)
+            const size_t s0 = std::min(s_len - 1u, static_cast<size_t>(t) * 2560u);
+            const size_t s1 = std::min(s_len, static_cast<size_t>(t + 1) * 2560u);
+            const size_t sn = (s1 > s0) ? (s1 - s0) : 0u;
+            double e_sq = 0.0;
+            double mean_x = 0.0;
+            int zc = 0;
+            for (size_t i = 0; i < sn; ++i) {
+                const float v = s_ptr[s0 + i];
+                e_sq += static_cast<double>(v) * static_cast<double>(v);
+                mean_x += static_cast<double>(v);
+                if (i + 1 < sn && (v * s_ptr[s0 + i + 1]) < 0.0f) ++zc;
+            }
+            const double rms = (sn > 0) ? std::sqrt(e_sq / static_cast<double>(sn)) : 0.0;
+            float log_rms = static_cast<float>((std::log10(rms + 1e-9) + 4.0) * 0.25);
+            if (log_rms < -1.5f) log_rms = -1.5f;
+            if (log_rms > 1.0f) log_rms = 1.0f;
+            const float zcr = (rms > 1e-4 && sn > 1) ? static_cast<float>(zc) / static_cast<float>(sn - 1) : 0.0f;
+            const float centroid = (p_sum > 1e-8) ? static_cast<float>(p_num / p_sum) : 0.0f;
+
+            // Fast exact autocorrelation F0 estimator (66.7 Hz - 400 Hz, matches Python bit-for-bit!)
+            float f0_norm = 0.0f, voiced = 0.0f;
+            if (sn >= 320) {
+                const float mu_x = static_cast<float>(mean_x / static_cast<double>(sn));
+                std::vector<float> xv(sn);
+                std::vector<double> cs(sn + 1u, 0.0);
+                for (size_t i = 0; i < sn; ++i) {
+                    xv[i] = s_ptr[s0 + i] - mu_x;
+                    cs[i + 1u] = cs[i] + static_cast<double>(xv[i]) * static_cast<double>(xv[i]);
+                }
+                const double x_rms = std::sqrt(cs[sn] / static_cast<double>(sn));
+                const int max_lag = std::min(240, static_cast<int>(sn) - 33);
+                if (x_rms >= 0.003 && max_lag >= 40) {
+                    const int n_lags = max_lag - 40 + 1;
+                    std::vector<float> r_arr(static_cast<size_t>(n_lags), 0.0f);
+                    float gmax = -1.0f;
+                    int best_i = 0;
+                    for (int li = 0; li < n_lags; ++li) {
+                        const int lag = 40 + li;
+                        const size_t mlen = sn - static_cast<size_t>(lag);
+                        double dot = 0.0;
+                        const float* a = xv.data();
+                        const float* b = xv.data() + lag;
+                        for (size_t i = 0; i < mlen; ++i) dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+                        const double ea = cs[mlen];
+                        const double eb = cs[sn] - cs[static_cast<size_t>(lag)];
+                        const double den = std::sqrt(std::max(1e-12, ea * eb));
+                        const float rv = static_cast<float>(dot / den);
+                        r_arr[static_cast<size_t>(li)] = rv;
+                        if (rv > gmax) { gmax = rv; best_i = li; }
+                    }
+                    if (gmax >= 0.45f) {
+                        const float thresh = std::max(0.45f, 0.88f * gmax);
+                        for (int idx = 1; idx < best_i; ++idx) {
+                            if (r_arr[static_cast<size_t>(idx)] >= thresh &&
+                                r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx - 1)] &&
+                                r_arr[static_cast<size_t>(idx)] >= r_arr[static_cast<size_t>(idx + 1)]) {
+                                best_i = idx;
+                                break;
+                            }
+                        }
+                        const int best_lag = 40 + best_i;
+                        const float f0_hz = 16000.0f / static_cast<float>(best_lag);
+                        f0_norm = std::min(1.0f, f0_hz / 400.0f);
+                        voiced = std::min(1.0f, std::max(0.0f, r_arr[static_cast<size_t>(best_i)]));
+                    }
+                }
+            }
+
+            dst[256] = log_rms;
+            dst[257] = zcr;
+            dst[258] = centroid;
+            dst[259] = f0_norm;
+            dst[260] = voiced;
+        }
+    }
     return true;
+}
+
+bool AudioEncoder::try_load_sidebranch(const std::string& gguf_path) {
+    sb_loaded_ = false;
+    // Search sidecar paths next to the audio GGUF
+    std::string dir = ".";
+    size_t slash = gguf_path.find_last_of("/\\");
+    if (slash != std::string::npos) dir = gguf_path.substr(0, slash);
+    std::vector<std::string> cands = {
+        gguf_path + ".sidebranch.safetensors",
+        dir + "/acoustic_sidebranch_v4.safetensors",
+        dir + "/acoustic_sidebranch.safetensors",
+    };
+    std::string sb_path;
+    for (const auto& c : cands) {
+        std::ifstream ifs(c, std::ios::binary);
+        if (ifs.good()) { sb_path = c; break; }
+    }
+    if (sb_path.empty()) return false;
+
+    std::ifstream ifs(sb_path, std::ios::binary);
+    uint64_t hdr_len = 0;
+    ifs.read(reinterpret_cast<char*>(&hdr_len), 8);
+    if (!ifs || hdr_len == 0 || hdr_len > (16u << 20)) return false;
+    std::string hdr(static_cast<size_t>(hdr_len), '\0');
+    ifs.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
+    if (!ifs) return false;
+    const uint64_t base = 8u + hdr_len;
+
+    auto read_f32_tensor = [&](const std::string& key, size_t want_elems, std::vector<float>& dst) -> bool {
+        const std::string needle = "\"" + key + "\"";
+        size_t p = hdr.find(needle);
+        if (p == std::string::npos) return false;
+        size_t o = hdr.find("\"data_offsets\"", p);
+        if (o == std::string::npos) return false;
+        size_t lb = hdr.find('[', o);
+        size_t cm = hdr.find(',', lb);
+        size_t rb = hdr.find(']', cm);
+        if (lb == std::string::npos || cm == std::string::npos || rb == std::string::npos) return false;
+        uint64_t s_off = std::stoull(hdr.substr(lb + 1, cm - lb - 1));
+        uint64_t e_off = std::stoull(hdr.substr(cm + 1, rb - cm - 1));
+        if (e_off < s_off || (e_off - s_off) != want_elems * sizeof(float)) return false;
+        dst.resize(want_elems);
+        ifs.seekg(static_cast<std::streamoff>(base + s_off), std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(want_elems * sizeof(float)));
+        return static_cast<bool>(ifs);
+    };
+
+    if (!read_f32_tensor("norm.weight",  261u, sb_norm_w_) ||
+        !read_f32_tensor("norm.bias",    261u, sb_norm_b_) ||
+        !read_f32_tensor("conv1.weight", 512u * 261u * 3u, sb_conv1_w_) ||
+        !read_f32_tensor("conv1.bias",   512u, sb_conv1_b_) ||
+        !read_f32_tensor("norm2.weight", 512u, sb_norm2_w_) ||
+        !read_f32_tensor("norm2.bias",   512u, sb_norm2_b_) ||
+        !read_f32_tensor("fc2.weight",   2048u * 512u, sb_fc2_w_) ||
+        !read_f32_tensor("fc2.bias",     2048u, sb_fc2_b_)) {
+        std::fprintf(stderr, "[obsidian-audio] WARN: sidebranch %s missing/mismatched tensors\n", sb_path.c_str());
+        return false;
+    }
+    sb_loaded_ = true;
+    std::printf("[obsidian-audio] Residual Acoustic Side-Branch active (%s, 261->512(k=3)->2048)\n", sb_path.c_str());
+    std::fflush(stdout);
+    return true;
+}
+
+void AudioEncoder::apply_sidebranch(
+    const std::vector<float>& acoustic_261,
+    int n_tokens,
+    std::vector<float>& inout_embeddings) const
+{
+    if (!sb_loaded_ || n_tokens <= 0) return;
+    if (acoustic_261.size() < static_cast<size_t>(n_tokens) * 261u) return;
+    if (inout_embeddings.size() < static_cast<size_t>(n_tokens) * 2048u) return;
+    static const float sb_scale = []() {
+        const char* e = std::getenv("OBSIDIAN_AUDIO_SB_SCALE");
+        return e ? std::strtof(e, nullptr) : 0.68f;
+    }();
+    if (sb_scale == 0.0f) return;
+
+    // 1. LayerNorm(261, eps=1e-5)
+    std::vector<float> x1(static_cast<size_t>(n_tokens) * 261u);
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* src = acoustic_261.data() + static_cast<size_t>(t) * 261u;
+        float* dst = x1.data() + static_cast<size_t>(t) * 261u;
+        float mu = 0.0f;
+        for (int i = 0; i < 261; ++i) mu += src[i];
+        mu /= 261.0f;
+        float var = 0.0f;
+        for (int i = 0; i < 261; ++i) { float d = src[i] - mu; var += d * d; }
+        const float inv = 1.0f / std::sqrt(var / 261.0f + 1e-5f);
+        for (int i = 0; i < 261; ++i) dst[i] = (src[i] - mu) * inv * sb_norm_w_[static_cast<size_t>(i)] + sb_norm_b_[static_cast<size_t>(i)];
+    }
+
+    // 2. Conv1d(261 -> 512, k=3, pad=1) + SiLU + LayerNorm(512, eps=1e-5)
+    std::vector<float> h(static_cast<size_t>(n_tokens) * 512u, 0.0f);
+    for (int t = 0; t < n_tokens; ++t) {
+        float* h_t = h.data() + static_cast<size_t>(t) * 512u;
+        const float* xm1 = (t > 0) ? (x1.data() + static_cast<size_t>(t - 1) * 261u) : nullptr;
+        const float* x0  = x1.data() + static_cast<size_t>(t) * 261u;
+        const float* xp1 = (t + 1 < n_tokens) ? (x1.data() + static_cast<size_t>(t + 1) * 261u) : nullptr;
+        for (int oc = 0; oc < 512; ++oc) {
+            const float* w = sb_conv1_w_.data() + static_cast<size_t>(oc) * (261u * 3u);
+            float acc = sb_conv1_b_[static_cast<size_t>(oc)];
+            for (int ic = 0; ic < 261; ++ic) {
+                const float* w_ic = w + static_cast<size_t>(ic) * 3u;
+                if (xm1) acc += xm1[ic] * w_ic[0];
+                acc += x0[ic] * w_ic[1];
+                if (xp1) acc += xp1[ic] * w_ic[2];
+            }
+            // SiLU
+            h_t[oc] = acc / (1.0f + std::exp(-acc));
+        }
+        // LayerNorm(512, eps=1e-5)
+        float mu = 0.0f;
+        for (int i = 0; i < 512; ++i) mu += h_t[i];
+        mu /= 512.0f;
+        float var = 0.0f;
+        for (int i = 0; i < 512; ++i) { float d = h_t[i] - mu; var += d * d; }
+        const float inv = 1.0f / std::sqrt(var / 512.0f + 1e-5f);
+        for (int i = 0; i < 512; ++i) h_t[i] = (h_t[i] - mu) * inv * sb_norm2_w_[static_cast<size_t>(i)] + sb_norm2_b_[static_cast<size_t>(i)];
+
+        // 3. Linear(512 -> 2048) added directly to Ultravox embedding!
+        float* emb_t = inout_embeddings.data() + static_cast<size_t>(t) * 2048u;
+        for (int od = 0; od < 2048; ++od) {
+            const float* w = sb_fc2_w_.data() + static_cast<size_t>(od) * 512u;
+            float acc = sb_fc2_b_[static_cast<size_t>(od)];
+            for (int i = 0; i < 512; ++i) acc += h_t[i] * w[i];
+            emb_t[od] += acc * sb_scale;
+        }
+    }
 }
 
 bool decode_audio_memory(

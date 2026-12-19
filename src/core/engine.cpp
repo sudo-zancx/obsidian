@@ -420,8 +420,9 @@ bool ObsidianEngine::encode_audio(
 
     // Compute Whisper 128-bin log-mel spectrogram on CPU (<1.5 ms, without holding GPU lock!)
     std::vector<float> mel;
+    std::vector<float> ac_feats;
     int real_frames = 0, n_tok = 0;
-    if (!audio_.compute_whisper_mel(pcm16k.data(), pcm16k.size(), mel, real_frames, n_tok)) {
+    if (!audio_.compute_whisper_mel(pcm16k.data(), pcm16k.size(), mel, real_frames, n_tok, &ac_feats)) {
         err = "audio: mel spectrogram failed";
         return false;
     }
@@ -438,6 +439,10 @@ bool ObsidianEngine::encode_audio(
     lk.unlock();
 
     bool ok = backend_->encode_audio_gpu(audio_, mel.data(), real_frames, out, err);
+
+    if (ok && audio_.has_sidebranch()) {
+        audio_.apply_sidebranch(ac_feats, out.n_tokens, out.embeddings);
+    }
 
     lk.lock();
     gpu_busy_ = false;
