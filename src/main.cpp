@@ -294,6 +294,16 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (engine.audio_active()) {
+            std::vector<float> dummy_pcm(4000, 0.0f);
+            obsidian::EncodedImage dummy_enc;
+            double ams = 0.0;
+            std::string aerr;
+            if (engine.encode_audio(dummy_pcm, 0, dummy_enc, ams, aerr)) {
+                std::printf("[obsidian] Auto-warmed native audio GPU encoder (%.1f ms)\n", ams);
+                std::fflush(stdout);
+            }
+        }
         if (!run_http_server(engine, rc.server, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 1;
